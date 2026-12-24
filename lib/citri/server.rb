@@ -61,7 +61,12 @@ module Citri
     def self.run(engine, host: '127.0.0.1', port: 8080)
       app = app(engine, host: host)
       url_host = host.include?(':') ? "[#{host}]" : host
-      Rackup::Handler::WEBrick.run(app, Host: host, Port: port, AccessLog: []) do |server|
+      # WEBrick's own listener sets SO_REUSEADDR. On Windows, that binds a port
+      # that another program already serves, and the other program keeps
+      # receiving the requests. TCPServer.new fails with EADDRINUSE instead.
+      exclusive = Gem.win_platform?
+      Rackup::Handler::WEBrick.run(app, Host: host, Port: port, AccessLog: [], DoNotListen: exclusive) do |server|
+        server.listeners << TCPServer.new(host, port) if exclusive
         %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
         warn "Citri chat UI at http://#{url_host}:#{port}/"
       end

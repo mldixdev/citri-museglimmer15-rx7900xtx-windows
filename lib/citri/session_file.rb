@@ -18,7 +18,7 @@ module Citri
 
     def write(path, fingerprint:, key:, tokens:, kv:, live:, checkpoints:)
       temporary = "#{path}.#{Random.rand(1 << 64).to_s(16)}.tmp"
-      File.open(temporary, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |io|
+      File.open(temporary, File::WRONLY | File::CREAT | File::EXCL | File::BINARY, 0o600) do |io|
         kv.call(io)
         at = io.size
         save = lambda do |snapshots|
