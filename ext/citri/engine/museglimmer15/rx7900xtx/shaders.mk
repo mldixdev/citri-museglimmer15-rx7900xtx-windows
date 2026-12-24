@@ -17,8 +17,8 @@ build/iq-tables.bin: build/iq-tables
 # The kernels Muse Glimmer loads (see lib/citri/engine/museglimmer15/rx7900xtx).
 SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_attention_prompt muse_features \
     muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_norm_scalar muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
-    muse_prompt_attention_full muse_prompt_attention_full_short muse_prompt_attention_short muse_rows1 muse_rows2 muse_rows4 muse_rows8 muse_rows_swiglu1 muse_rows_swiglu2 muse_rows_swiglu4 muse_rows_swiglu8 muse_selector muse_verify_f16 muse_verify_int8 \
-    muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 \
+    muse_prompt_attention_full muse_prompt_attention_full_short muse_prompt_attention_short muse_rows1 muse_rows2 muse_rows4 muse_rows8 muse_rows8_head muse_rows_swiglu1 muse_rows_swiglu2 muse_rows_swiglu4 muse_rows_swiglu8 muse_selector muse_verify_f16 muse_verify_int8 \
+    muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows8_head muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 \
     muse_verify_swiglu prepare prepare_prompt prompt_attention qwen4_backbone_wmma qwen4_verify_partial \
     tile_matvec tile_prompt
 all: $(addprefix build/,$(addsuffix .spv,$(SHADERS)))
@@ -95,6 +95,13 @@ build/muse_rows4.spv: shaders/muse_rows.comp | build
 
 build/muse_rows8.spv: shaders/muse_rows.comp | build
 	glslc --target-env=vulkan1.3 -DTOKENS=8 -O $< -o $@
+
+# The drafter's output head: the target's weights, at the drafter's binding 6.
+build/muse_rows8_head.spv: shaders/muse_rows.comp | build
+	glslc --target-env=vulkan1.3 -DTOKENS=8 -DWEIGHTS_BINDING=6 -O $< -o $@
+
+build/muse_verify_rows8_head.spv: shaders/muse_verify_rows.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/tile_dot.glsl | build
+	glslc --target-env=vulkan1.3 -DTOKENS=8 -DWEIGHTS_BINDING=6 -O $< -o $@
 
 build/muse_rows_swiglu1.spv: shaders/muse_rows.comp | build
 	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKENS=1 -O $< -o $@

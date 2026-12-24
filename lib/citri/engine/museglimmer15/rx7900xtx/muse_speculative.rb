@@ -17,11 +17,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # region:).
     def self.open(draft, target, capacity, verifier, lifetime: nil, graph: nil, region: nil)
       contexts, offsets = verifier.tap_sources.transpose
-      graph ||= MuseDrafter.new(draft, target, capacity, sources: offsets)
+      head_context, head = verifier.head_source
+      graph ||= MuseDrafter.new(draft, target, capacity, sources: offsets, head: head)
       raise ArgumentError, "the drafter's sources are not the verifier's taps" unless graph.sources == offsets
+      raise ArgumentError, "the drafter's head is not the verifier's" unless graph.head == head
       embedding = Weights::MappedRows.new(target.path, target.tensors.fetch('token_embd.weight'))
       lifetime&.defer { embedding.close }
-      graph.run(resident: true, shared: contexts, lifetime: lifetime, region: region) do |ctx, arena, _|
+      graph.run(resident: true, shared: contexts+[head_context], lifetime: lifetime, region: region) do |ctx, arena, _|
         yield new(graph, ctx, arena, embedding)
       end
     ensure

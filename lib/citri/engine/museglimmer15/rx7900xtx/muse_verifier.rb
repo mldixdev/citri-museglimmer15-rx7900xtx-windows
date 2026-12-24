@@ -15,6 +15,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch(width))
 
+    # The head group's word offset of output.weight, which the drafter reads
+    # too. It precedes everything that depends on the sampling settings.
+    def head_weight = @weights.fetch('output.weight').first
+
     # Whether sixteen rows read each weight once (muse_verify_int8, for Q4_K
     # with one scale per super-block); other formats take the generic tiles.
     def wide? = !@tiled
@@ -280,6 +284,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The five tap groups' contexts and the word offsets of their feature
     # rows (row i of the last run at offset+i*width), in tap order.
     def tap_sources = @taps
+
+    # The head group's context and the word offset of its output.weight.
+    def head_source = [@chain.last, @active.last.first.head_weight]
 
     # The widest verification that costs about as much as one row.
     def widest = @active.all? { |g, _, _| g.wide? } ? 16 : 8

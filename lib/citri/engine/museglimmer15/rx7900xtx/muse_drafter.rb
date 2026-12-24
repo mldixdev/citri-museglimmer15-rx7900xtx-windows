@@ -25,11 +25,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # scores the other eight, for a verification of sixteen rows.
     PROPOSALS = 7
     REST = BLOCK-1-PROPOSALS
-    attr_reader :gather, :inject_position, :anchor, :taps, :mask, :sources
+    attr_reader :gather, :inject_position, :anchor, :taps, :mask, :sources, :head
 
     # sources: the word offsets of the five target taps (in tap order) in
-    # the arenas bound at bindings 1 to 5.
-    def initialize(draft, target, capacity, sources:)
+    # the arenas bound at bindings 1 to 5. head: the word offset of the
+    # target's output.weight in the arena bound at binding 6, which the
+    # drafter's proposals use as they are (a copy would take 0.65 GiB more,
+    # and this arena past the 2 GiB that the Windows driver allows).
+    def initialize(draft, target, capacity, sources:, head:)
       meta = draft.metadata
       expected = { 'block_count' => LAYERS, 'block_size' => BLOCK, 'attention.causal' => 0, 'conv_kernel_size' => 2,
                    'selector_rank' => RANK, 'selector_top_k' => CANDIDATES, 'attention.key_length' => 128,
@@ -42,6 +45,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       raise ArgumentError, "the drafter's quantized matrices must be Q4_K: #{other.name} of #{draft.path} is #{other.type}" if other
       @target = target
       @sources = sources
+      @head = head
       raise ArgumentError, 'expected five tap sources' unless sources.size == LAYERS
       @taps = meta.fetch('dflash.target_layers')
       @mask = meta.fetch('tokenizer.ggml.mask_token_id')
@@ -142,14 +146,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def weight_row_bytes(t, expand) = expand ? t.dims.first*2 : super
 
-    # The output head is the target's.
+    # The output head is the target's, in its own arena.
     def weight(name)
       return super unless name == 'output.weight' && @layer.nil?
-      @head ||= begin
-        t = @target_head = @target.tensors.fetch(name)
-        @words = (@words + 15) & ~15
-        [reserve((weight_row_bytes(t, false)*@vocab+3)/4), t, false]
-      end
+      [@head, @target_head ||= @target.tensors.fetch(name), false]
     end
 
     def weight_model(tensor) = tensor.equal?(@target_head) ? @target : super
@@ -164,8 +164,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       arena[(@input+@emb)*4, mask.bytesize*(BLOCK-1)] = mask*(BLOCK-1)
       @part_schedules.each_value { |base, params, _| arena[base*4, params.bytesize] = params }
-      offset, t, = @head
-      File.open(@target.path, 'rb') { |io| Weights.load(io, t, arena+offset*4, false, tile_words: weight_layout(t)) }
       File.open(@model.path, 'rb') do |io|
         [[@predecessor, 'selector_predecessor.weight'], [@successor, 'selector_successor.weight']].each do |at, name|
           Weights.load(io, @model.tensors.fetch(name), arena+at*4, false)
@@ -277,7 +275,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         # One kernel reads the head once for up to eight rows, as
         # verification does.
         params = [0, @quantized.fetch(y)+(first+1)*10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, rows]
-        kernel, group_rows = strips?(t) ? ['muse_rows8', 32] : ['muse_verify_rows8', 8]
+        kernel, group_rows = strips?(t) ? ['muse_rows8_head', 32] : ['muse_verify_rows8_head', 8]
         direct_variant(kernel, [projection_format(t), 0], params, @vocab/group_rows, 1)
         @rest_first = @dispatches.last if first.positive?
         lists = Array.new(2) { reserve(rows*((@vocab+255)/256)*CANDIDATES*2) }

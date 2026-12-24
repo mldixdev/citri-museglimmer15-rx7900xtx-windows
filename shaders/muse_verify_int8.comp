@@ -106,8 +106,13 @@ void main() {
                 uint other=subgroupShuffleXor(loaded[m][b],16);
                 words[m][b]=half_index==h ? loaded[m][b] : other;
             }
-            vec2 factors_h=half_index==h ? own_factors : vec2(subgroupShuffleXor(own_factors.x,16),subgroupShuffleXor(own_factors.y,16));
-            int total_h=half_index==h ? own_total : subgroupShuffleXor(own_total,16);
+            // Shuffle outside the selection: in its branch the lanes that own the
+            // values are inactive, and reading an inactive lane is undefined
+            // (AMD's Windows driver then returns something else).
+            vec2 other_factors=vec2(subgroupShuffleXor(own_factors.x,16),subgroupShuffleXor(own_factors.y,16));
+            int other_total=subgroupShuffleXor(own_total,16);
+            vec2 factors_h=half_index==h ? own_factors : other_factors;
+            int total_h=half_index==h ? own_total : other_total;
             MAT(int8_t,gl_MatrixUseB) xb[GROUP/16];
             [[unroll]] for(uint ks=0;ks<GROUP/16;ks++) {
                 uint k=g*GROUP+ks*16;

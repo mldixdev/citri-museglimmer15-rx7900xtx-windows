@@ -33,8 +33,16 @@ layout(local_size_x=32*KSPLIT) in;
 layout(constant_id=1) const uint packed=0;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(binding=0,std430) restrict readonly buffer Words { uint words[]; };
-// Weight tensors start 16-word aligned.
+// Weight tensors start 16-word aligned. WEIGHTS_BINDING: the binding of the
+// arena that holds them, when it is not this one (the drafter's output head
+// is the target's).
+#ifdef WEIGHTS_BINDING
+layout(binding=WEIGHTS_BINDING,std430) restrict readonly buffer Quads { uvec4 quads[]; };
+layout(binding=WEIGHTS_BINDING,std430) restrict readonly buffer Factors { uint factor_words[]; };
+#else
 layout(binding=0,std430) restrict readonly buffer Quads { uvec4 quads[]; };
+#define factor_words words
+#endif
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,stats,stats_stride,tokens; } p;
 #ifdef SWIGLU
 #define MATS 2
@@ -65,7 +73,7 @@ void main() {
         uint factors[MATS];
         [[unroll]] for(uint m=0;m<MATS;m++) {
             [[unroll]] for(uint b=0;b<8;b++) q[m][b]=quads[at[m]/4+(8*g+b)*16+strip_row];
-            factors[m]=words[at[m]+blocks*64+16*g+strip_row];
+            factors[m]=factor_words[at[m]+blocks*64+16*g+strip_row];
         }
         int sums[MATS][TOKENS], total[TOKENS];
         [[unroll]] for(uint t=0;t<TOKENS;t++) {
