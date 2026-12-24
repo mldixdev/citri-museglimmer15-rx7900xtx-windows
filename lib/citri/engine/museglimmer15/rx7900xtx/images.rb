@@ -27,9 +27,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # The GPU memory the encoder takes beside its weights (the file): the
     # buffers for the largest image (1,024 tokens) and the Vulkan context,
-    # 338 MiB as measured with the pinned llama.cpp, and some room. They
-    # depend on the projector's architecture, not on its quantization.
-    GPU_EXTRA = 400 * 2**20
+    # 338 MiB (410 on Windows) as measured with the pinned llama.cpp, and
+    # some room. They depend on the projector's architecture, not on its
+    # quantization.
+    GPU_EXTRA = 480 * 2**20
     # Muse Glimmer 1.5's projector, whose GPU_EXTRA this is.
     SHAPE = {'projector_type' => 'muse-glimmer-1.5', 'image_size' => 896, 'patch_size' => 14,
              'spatial_merge_size' => 2, 'embedding_length' => 1536}.freeze
@@ -49,8 +50,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # gate.call(gpu_bytes) makes room or raises NoRoom, and close_gpu closes
     # it. A CPU context, with the projector mapped from its file, tokenizes;
     # it also encodes, much more slowly, every image (device: :cpu) or those
-    # that the GPU cannot take (:auto). Between requests the encoder stays
-    # open unless memory_short.call says that the GPU needs its memory.
+    # that the GPU cannot take or fails to encode (:auto). Between requests
+    # the encoder stays open unless memory_short.call says that the GPU needs
+    # its memory.
     attr_reader :gpu_bytes, :device
     attr_accessor :gate, :memory_short
 
@@ -117,24 +119,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # block, called before each, may raise to stop.
     def encode(ids, from = 0)
       indices = ids.drop(from).select(&:negative?).map { |id| (-id - 1) / SPAN }.uniq
-      todo = indices.map { |index| @by_index.fetch(index) { raise KeyError, 'the image is no longer known' } }
-                    .reject(&:embeddings)
+      todo = indices.map { |index| known(index) }.reject(&:embeddings)
       todo.each do |image|
         yield if block_given?
         bytes = @pending&.[](image.index) or raise KeyError, 'the request did not send this image'
-        embeddings, = Vision.encode(encoder, bytes)
+        embeddings = read(bytes)
         raise 'the encoder gave a different token count' unless embeddings.bytesize == image.count*@width*4
         image.embeddings = embeddings
       end
       todo.size
     ensure
-      close_gpu if @gpu_handle && @memory_short&.call
+      close_gpu if @gpu_handle && memory_short?
     end
 
     def fetch(id)
       n = -id - 1
-      image = @by_index.fetch(n / SPAN) { raise KeyError, 'the image is no longer known' }
-      [image, n % SPAN]
+      [known(n / SPAN), n % SPAN]
     end
 
     # The embedding row of one image token (encode first).
@@ -145,6 +145,31 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     private
+
+    # While another request sends the image again, ids moves it in the table.
+    def known(index)
+      @lock.synchronize { @by_index.fetch(index) { raise KeyError, 'the image is no longer known' } }
+    end
+
+    # An image's embedding rows. The encoder allocates its buffers with the
+    # first image, so an open encoder can still fail for want of memory.
+    def read(bytes)
+      handle = encoder
+      Vision.encode(handle, bytes).first
+    rescue RuntimeError => e
+      raise unless @device == :auto && handle && handle != @cpu
+      warn "reading an image on the CPU: #{e.message}"
+      close_gpu
+      Vision.encode(@cpu, bytes).first
+    end
+
+    # Memory that cannot be measured counts as short.
+    def memory_short?
+      @memory_short&.call
+    rescue StandardError => e
+      warn "closing the image encoder: #{e.message}"
+      true
+    end
 
     def encoder
       return @cpu if @device == :cpu

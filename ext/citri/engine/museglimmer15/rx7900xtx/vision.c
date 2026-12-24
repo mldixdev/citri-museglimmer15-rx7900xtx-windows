@@ -5,11 +5,13 @@
 #undef DEPRECATED
 #include "llama.h"
 #include "mtmd.h"
-#include "mtmd-helper.h"
 #include "ggml-backend.h"
 
+#include <limits.h>
 #include <ruby/thread.h>
 #include <string.h>
+#include <webp/decode.h>
+#include <webp/demux.h>
 
 static VALUE vision_class;
 
@@ -35,29 +37,24 @@ static struct vision *vision(VALUE value) {
     return v;
 }
 
-static void free_bitmap(struct mtmd_helper_bitmap_wrapper *w) {
-    if (w->bitmap) mtmd_bitmap_free(w->bitmap);
-    if (w->video_ctx) mtmd_helper_video_free(w->video_ctx);
-}
-
-// gpu: nil for the CPU, or the PCI address of the GPU to encode on, which must
-// be one of ggml's devices (its device_id). name: the GPU's name, by which to
-// find it where ggml has no address (AMD's driver for Windows does not list
+// gpu and name: nil for the CPU, or the GPU to encode on, one of ggml's
+// devices: its PCI address (their device_id) and its name. The name finds it
+// where either side has no address (AMD's driver for Windows does not list
 // VK_EXT_pci_bus_info); of equal cards, that takes ggml's first.
 static VALUE vision_open(VALUE self, VALUE path, VALUE vocab, VALUE width, VALUE threads, VALUE gpu, VALUE name) {
     struct mtmd_context_params params = mtmd_context_params_default();
-    params.use_gpu = !NIL_P(gpu);
+    params.use_gpu = !NIL_P(gpu) || !NIL_P(name);
     if (params.use_gpu) {
-        const char *address = StringValueCStr(gpu), *called = StringValueCStr(name);
+        const char *address = NIL_P(gpu) ? NULL : StringValueCStr(gpu), *called = NIL_P(name) ? "" : StringValueCStr(name);
         for (size_t i = 0; i < ggml_backend_dev_count() && !params.device; ++i) {
             ggml_backend_dev_t device = ggml_backend_dev_get(i);
             struct ggml_backend_dev_props props;
             ggml_backend_dev_get_props(device, &props);
             if (props.type == GGML_BACKEND_DEVICE_TYPE_GPU &&
-                (props.device_id ? !strcmp(props.device_id, address) : !strcmp(props.description, called)))
+                (address && props.device_id ? !strcmp(props.device_id, address) : !strcmp(props.description, called)))
                 params.device = device;
         }
-        if (!params.device) rb_raise(rb_eArgError, "ggml has no GPU at %s (%s)", address, called);
+        if (!params.device) rb_raise(rb_eArgError, "ggml has no GPU at %s (%s)", address ? address : "an unknown address", called);
     }
     params.use_mmap = true;
     params.n_threads = NUM2INT(threads);
@@ -82,27 +79,101 @@ static VALUE vision_close(VALUE self, VALUE value) {
     return Qnil;
 }
 
+// Wuffs behind stb_image's interface, as llama.cpp builds it (vendor/wuffs).
+unsigned char *stbi_load_from_memory(const unsigned char *data, int size, int *width, int *height, int *channels, int wanted);
+void stbi_image_free(void *pixels);
+
+struct picture {
+    int width, height;
+    unsigned char *pixels;
+    void (*release)(void *pixels);
+};
+
+/* RGBA to RGB in place. What is transparent shows the page behind the image:
+ * white, or black when what the image shows next to it, which the page could
+ * hide, is light. An image that is clear everywhere keeps its colours: some
+ * programs leave the alpha channel at 0. */
+static void lay_on_page(struct picture *p) {
+    unsigned char *px = p->pixels;
+    size_t w = p->width, n = w * p->height, edge = 0, dark = 0;
+    unsigned any = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char *c = px + 4*i;
+        any |= c[3];
+        if (c[3] < 128) continue;
+        size_t x = i % w;
+        if (!((x && c[-1] < 128) || (x+1 < w && c[7] < 128) ||
+              (i >= w && px[4*(i-w)+3] < 128) || (i+w < n && px[4*(i+w)+3] < 128))) continue;
+        ++edge;
+        dark += 2*c[0] + 5*c[1] + c[2] < 8*192;
+    }
+    unsigned page = dark*10 < edge ? 0 : 255;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned alpha = any ? px[4*i+3] : 255;
+        for (int k = 0; k < 3; ++k) px[3*i+k] = (px[4*i+k]*alpha + page*(255-alpha) + 127) / 255;
+    }
+}
+
+// The first picture of an animated WebP as RGBA, for WebPFree; NULL if it is none.
+static uint8_t *first_picture(const uint8_t *data, size_t size, int width, int height) {
+    WebPData file = {data, size};
+    WebPAnimDecoder *pictures = WebPAnimDecoderNew(&file, NULL);
+    uint8_t *canvas, *pixels = NULL;
+    int time;
+    if (pictures && WebPAnimDecoderGetNext(pictures, &canvas, &time) && (pixels = WebPMalloc((size_t)width * height * 4)))
+        memcpy(pixels, canvas, (size_t)width * height * 4);
+    WebPAnimDecoderDelete(pictures);
+    return pixels;
+}
+
+/* An image file's pixels as RGB, to release. mtmd's own reader has no WebP,
+ * and drops the alpha channel: what is clear is then most often black. */
+static struct picture read_picture(VALUE bytes) {
+    StringValue(bytes);
+    const unsigned char *data = (const unsigned char *)RSTRING_PTR(bytes);
+    size_t size = RSTRING_LEN(bytes);
+    struct picture p = {0};
+    if (WebPGetInfo(data, size, &p.width, &p.height)) {
+        p.pixels = WebPDecodeRGBA(data, size, &p.width, &p.height);
+        if (!p.pixels) p.pixels = first_picture(data, size, p.width, p.height);
+        p.release = WebPFree;
+    } else if (size <= INT_MAX) {
+        p.pixels = stbi_load_from_memory(data, (int)size, &p.width, &p.height, NULL, 4);
+        p.release = stbi_image_free;
+    }
+    if (!p.pixels) rb_raise(rb_eArgError, "could not decode the image");
+    lay_on_page(&p);
+    return p;
+}
+
+// Returns [width, height, rgb]: what the encoder's preprocessing gets.
+static VALUE vision_decode(VALUE self, VALUE bytes) {
+    struct picture p = read_picture(bytes);
+    VALUE rgb = rb_str_new((const char *)p.pixels, (long)p.width * p.height * 3);
+    p.release(p.pixels);
+    return rb_ary_new_from_args(3, INT2NUM(p.width), INT2NUM(p.height), rgb);
+}
+
 // The image chunk of one image: decoded, resized and split into tokens by
 // mtmd's preprocessing, which does not run the encoder.
 struct image_chunk {
-    struct mtmd_helper_bitmap_wrapper bitmap;
+    mtmd_bitmap *bitmap;
     mtmd_input_chunks *chunks;
     const mtmd_input_chunk *image;
 };
 
 static void free_chunk(struct image_chunk *c) {
     if (c->chunks) mtmd_input_chunks_free(c->chunks);
-    free_bitmap(&c->bitmap);
+    mtmd_bitmap_free(c->bitmap);
 }
 
 static void tokenize_image(mtmd_context *ctx, VALUE bytes, struct image_chunk *c) {
-    StringValue(bytes);
-    struct mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
-    c->bitmap = mtmd_helper_bitmap_init_from_buf(ctx, (const unsigned char *)RSTRING_PTR(bytes), RSTRING_LEN(bytes), false, opt);
+    struct picture p = read_picture(bytes);
+    c->bitmap = mtmd_bitmap_init(p.width, p.height, p.pixels);
+    p.release(p.pixels);
     c->chunks = NULL;
     c->image = NULL;
-    if (!c->bitmap.bitmap) rb_raise(rb_eArgError, "could not decode the image");
-    const mtmd_bitmap *bitmaps[] = {c->bitmap.bitmap};
+    const mtmd_bitmap *bitmaps[] = {c->bitmap};
     mtmd_input_text text = {mtmd_default_marker(), strlen(mtmd_default_marker()), false, true};
     c->chunks = mtmd_input_chunks_init();
     int32_t status = mtmd_tokenize(ctx, c->chunks, &text, bitmaps, 1);
@@ -180,6 +251,7 @@ void citri_init_vision(VALUE citri) {
     vision_class = rb_define_class_under(citri, "Vision", rb_cObject);
     rb_undef_alloc_func(vision_class);
     rb_define_singleton_method(vision_class, "native_open", vision_open, 6);
+    rb_define_singleton_method(vision_class, "decode", vision_decode, 1);
     rb_define_singleton_method(vision_class, "close", vision_close, 1);
     rb_define_singleton_method(vision_class, "encode", vision_encode, 2);
     rb_define_singleton_method(vision_class, "tokenize", vision_tokenize, 2);
