@@ -8,6 +8,7 @@
 #include "mtmd-helper.h"
 #include "ggml-backend.h"
 
+#include <ruby/thread.h>
 #include <string.h>
 
 static VALUE vision_class;
@@ -39,21 +40,24 @@ static void free_bitmap(struct mtmd_helper_bitmap_wrapper *w) {
     if (w->video_ctx) mtmd_helper_video_free(w->video_ctx);
 }
 
-// gpu: nil for the CPU, or the PCI address of the GPU to encode on (ggml's
-// device_id), which must be one of ggml's devices.
-static VALUE vision_open(VALUE self, VALUE path, VALUE vocab, VALUE width, VALUE threads, VALUE gpu) {
+// gpu: nil for the CPU, or the PCI address of the GPU to encode on, which must
+// be one of ggml's devices (its device_id). name: the GPU's name, by which to
+// find it where ggml has no address (AMD's driver for Windows does not list
+// VK_EXT_pci_bus_info); of equal cards, that takes ggml's first.
+static VALUE vision_open(VALUE self, VALUE path, VALUE vocab, VALUE width, VALUE threads, VALUE gpu, VALUE name) {
     struct mtmd_context_params params = mtmd_context_params_default();
     params.use_gpu = !NIL_P(gpu);
     if (params.use_gpu) {
-        const char *address = StringValueCStr(gpu);
+        const char *address = StringValueCStr(gpu), *called = StringValueCStr(name);
         for (size_t i = 0; i < ggml_backend_dev_count() && !params.device; ++i) {
             ggml_backend_dev_t device = ggml_backend_dev_get(i);
             struct ggml_backend_dev_props props;
             ggml_backend_dev_get_props(device, &props);
-            if (props.type == GGML_BACKEND_DEVICE_TYPE_GPU && props.device_id && !strcmp(props.device_id, address))
+            if (props.type == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                (props.device_id ? !strcmp(props.device_id, address) : !strcmp(props.description, called)))
                 params.device = device;
         }
-        if (!params.device) rb_raise(rb_eArgError, "ggml has no GPU at %s", address);
+        if (!params.device) rb_raise(rb_eArgError, "ggml has no GPU at %s (%s)", address, called);
     }
     params.use_mmap = true;
     params.n_threads = NUM2INT(threads);
@@ -137,13 +141,31 @@ static VALUE vision_tokenize(VALUE self, VALUE value, VALUE bytes) {
     return result;
 }
 
+/* Encoding takes seconds on the CPU and touches no Ruby object, so it releases
+ * the GVL: the server's keepalives go on, which also find out whether the
+ * client is still there. Only this may run the context meanwhile; tokenizing
+ * with it is thread-safe. */
+struct encoding {
+    mtmd_context *ctx;
+    const mtmd_input_chunk *image;
+    int32_t status;
+};
+
+static void *encode_body(void *data) {
+    struct encoding *e = data;
+    e->status = mtmd_encode_chunk(e->ctx, e->image);
+    return NULL;
+}
+
 // Returns [embeddings, positions, n_pos]: float32 rows of the model's input
 // width, one per image token, then as tokenize.
 static VALUE vision_encode(VALUE self, VALUE value, VALUE bytes) {
     struct vision *v = vision(value);
     struct image_chunk c;
     tokenize_image(v->ctx, bytes, &c);
-    if (mtmd_encode_chunk(v->ctx, c.image) != 0) {
+    struct encoding e = {v->ctx, c.image, 0};
+    rb_thread_call_without_gvl(encode_body, &e, NULL, NULL);
+    if (e.status != 0) {
         free_chunk(&c);
         rb_raise(rb_eRuntimeError, "could not encode the image");
     }
@@ -157,7 +179,7 @@ static VALUE vision_encode(VALUE self, VALUE value, VALUE bytes) {
 void citri_init_vision(VALUE citri) {
     vision_class = rb_define_class_under(citri, "Vision", rb_cObject);
     rb_undef_alloc_func(vision_class);
-    rb_define_singleton_method(vision_class, "native_open", vision_open, 5);
+    rb_define_singleton_method(vision_class, "native_open", vision_open, 6);
     rb_define_singleton_method(vision_class, "close", vision_close, 1);
     rb_define_singleton_method(vision_class, "encode", vision_encode, 2);
     rb_define_singleton_method(vision_class, "tokenize", vision_tokenize, 2);

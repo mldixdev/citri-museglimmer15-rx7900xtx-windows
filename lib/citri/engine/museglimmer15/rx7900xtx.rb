@@ -18,6 +18,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--disable-draft' => 'Decode without a drafter',
       '--mmproj FILE' => 'Accept images, encoded with this vision projector GGUF (default: the preset\'s)',
       '--disable-vision' => 'Accept no images',
+      '--vision-device WHERE' => "Read images on the #{Images::DEVICES.join(', ')} (default auto: the GPU, or the CPU, much more slowly, when it has no room)",
       '--model-id NAME' => 'Model ID reported by the API (default: the GGUF general.name)',
       '--max-output-tokens N' => 'Output token cap (default remaining context)',
       '--seed N' => 'Sampling seed (default random per request)',
@@ -42,7 +43,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # numbers and symbols.
   # share_drafter: true makes the drafter share GPU memory with prefill even
   # when everything fits (for tests).
-  def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
+  def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, vision_device: :auto, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 4096,
                  tolerant_tool_calls: false, recode: nil, share_drafter: false)
@@ -50,6 +51,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @context_size = integer('context-size', context_size) if explicit
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
+    vision_device = vision_device.to_sym
+    raise ArgumentError, "vision-device must be one of #{Images::DEVICES.join(', ')}" unless Images::DEVICES.include?(vision_device)
     raise ArgumentError, 'tolerant-tool-calls must be enabled or disabled' unless [true, false].include?(tolerant_tool_calls)
     @tolerant_tool_calls = tolerant_tool_calls
     raise ArgumentError, 'recode must be enabled or disabled' unless [nil, true, false].include?(recode)
@@ -88,20 +91,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
     @message_start, @message_body, @message_end = %w[<|start|> <|message|> <|eom|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
-    @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
+    @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length'), device: vision_device) if mmproj
     build = plan_memory(draft, gpu_index, requested, explicit, share_drafter)
     @context_size = build.capacity
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, sessions: sessions,
                                  ram_mib: budget, storage: storage, images: @images, image_token: @image_token,
                                  share_drafter: build.share, build: build)
     @cache.allocate(@defaults)
-    if @images && (room = @cache.room_for_images) < @images.gpu_bytes
-      @vision_off = "images are off: the image encoder needs #{@images.gpu_bytes / 2**20} MiB of GPU memory and " \
-                    "#{room / 2**20} MiB can be made free"
-      warn "warning: #{@vision_off}"
-      @cache.disable_images
-      @images.close
-      @images = nil
+    if @images && @images.device != :cpu && (room = @cache.room_for_images) < @images.gpu_bytes
+      lacking = "the image encoder needs #{@images.gpu_bytes / 2**20} MiB of GPU memory and #{room / 2**20} MiB can be made free"
+      if @images.device == :auto
+        warn "warning: images will be read on the CPU: #{lacking}"
+      else
+        @vision_off = "images are off: #{lacking}"
+        warn "warning: #{@vision_off}"
+        @cache.disable_images
+        @images.close
+        @images = nil
+      end
     end
   end
 

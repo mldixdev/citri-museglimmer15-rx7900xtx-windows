@@ -41,24 +41,30 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       raise ArgumentError, "#{File.basename(mmproj)} is not a Muse Glimmer 1.5 vision projector"
     end
 
-    # Images encode on the GPU: the encoder opens there when an image is
-    # first encoded, after gate.call(gpu_bytes) makes room or raises, and
-    # close_gpu closes it. A CPU context, with the projector mapped from its
-    # file, only tokenizes.
-    attr_reader :gpu_bytes
-    attr_accessor :gate
+    # Raised by gate when the GPU cannot give the encoder its memory.
+    NoRoom = Class.new(ArgumentError)
+    DEVICES = %i[auto gpu cpu].freeze
 
-    def initialize(mmproj, vocab, width, threads: Etc.nprocessors)
+    # On the GPU, the encoder opens when an image is first encoded, after
+    # gate.call(gpu_bytes) makes room or raises NoRoom, and close_gpu closes
+    # it. A CPU context, with the projector mapped from its file, tokenizes;
+    # it also encodes, much more slowly, every image (device: :cpu) or those
+    # that the GPU cannot take (:auto). Between requests the encoder stays
+    # open unless memory_short.call says that the GPU needs its memory.
+    attr_reader :gpu_bytes, :device
+    attr_accessor :gate, :memory_short
+
+    def initialize(mmproj, vocab, width, threads: Etc.nprocessors, device: :auto)
       self.class.check(mmproj)
-      @mmproj, @vocab, @threads, @width = mmproj, vocab, threads, width
+      @mmproj, @vocab, @threads, @width, @device = mmproj, vocab, threads, width, device
       @gpu_bytes = File.size(mmproj) + GPU_EXTRA
-      @cpu = Vision.native_open(mmproj, vocab, width, threads, nil)
+      @cpu = Vision.native_open(mmproj, vocab, width, threads, nil, nil)
       @by_index = {}
       @lock = Mutex.new
     end
 
-    # The PCI address of the GPU to encode on.
-    attr_writer :gpu_address
+    # The GPU to encode on: its PCI address and its name.
+    attr_writer :gpu
 
     # Whether the encoder is open on the GPU.
     def gpu_open? = !!@gpu_handle
@@ -107,18 +113,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # Before prefilling ids from position from: encodes the images whose
-    # tokens are there and that are not encoded yet. Returns how many.
+    # tokens are there and that are not encoded yet. Returns how many. The
+    # block, called before each, may raise to stop.
     def encode(ids, from = 0)
       indices = ids.drop(from).select(&:negative?).map { |id| (-id - 1) / SPAN }.uniq
       todo = indices.map { |index| @by_index.fetch(index) { raise KeyError, 'the image is no longer known' } }
                     .reject(&:embeddings)
       todo.each do |image|
+        yield if block_given?
         bytes = @pending&.[](image.index) or raise KeyError, 'the request did not send this image'
         embeddings, = Vision.encode(encoder, bytes)
         raise 'the encoder gave a different token count' unless embeddings.bytesize == image.count*@width*4
         image.embeddings = embeddings
       end
       todo.size
+    ensure
+      close_gpu if @gpu_handle && @memory_short&.call
     end
 
     def fetch(id)
@@ -137,10 +147,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     private
 
     def encoder
+      return @cpu if @device == :cpu
       return @gpu_handle if @gpu_handle
-      raise 'the GPU to encode images on is not known yet' unless @gpu_address
+      raise 'the GPU to encode images on is not known yet' unless @gpu
       @gate&.call(@gpu_bytes)
-      @gpu_handle = Vision.native_open(@mmproj, @vocab, @width, @threads, @gpu_address)
+      @gpu_handle = Vision.native_open(@mmproj, @vocab, @width, @threads, *@gpu)
+    rescue ArgumentError, IOError => e
+      raise unless @device == :auto
+      warn "reading an image on the CPU: #{e.message}"
+      @cpu
     end
   end
 

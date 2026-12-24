@@ -55,6 +55,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # and this process's allocations beside the arenas (about 32 MiB on an
     # RX 7900 XTX) and some room for other processes.
     MARGIN = 100 * 2**20
+    # With less than this left, the image encoder closes once it has read a
+    # request's images, which costs the next image about 0.7 s: a desktop's
+    # programs take what is left, and for them Windows would move part of the
+    # model to system memory.
+    ENCODER_SPARE = 2 * 2**30
     # Chosen context sizes are multiples of this, and at least this.
     STEP = 4096
 
@@ -176,7 +181,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # memory (make_room).
       @region = if @share_drafter
                   SharedRegion.new(graphs, build.drafter)
-                elsif build.drafter && @images
+                elsif build.drafter && images_on_gpu?
                   SharedRegion.new([], build.drafter)
                 end
       taps = @draft_model ? @draft_model.metadata.fetch('dflash.target_layers') : []
@@ -192,12 +197,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         end
       end
       @configuration = key
-      if @images
+      if images_on_gpu?
         @vram = VRAMCounter.new(Compute.pci_address(@target.context))
-        @images.gpu_address = @vram.address
+        @images.gpu = [@vram.address, Compute.device_name(@target.context)]
         @images.gate = method(:make_room)
+        @images.memory_short = -> { !@released && Compute.vram_available(@gpu_index) < ENCODER_SPARE }
       end
     end
+
+    def images_on_gpu? = @images && @images.device != :cpu
 
     # Before the image encoder opens on the GPU (Images#gate): leaves bytes
     # of VRAM free, giving the encoder the region's memory (the drafter's,
@@ -208,8 +216,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       return if available >= bytes
       unless @region && !@released && available + @region.bytes >= bytes
         message = "GPU memory is full: an image needs #{bytes / 2**20} MiB and #{available / 2**20} MiB are free"
-        warn "error: refusing an image: #{message}"
-        raise ArgumentError, message
+        raise Images::NoRoom, message
       end
       warn 'moving the drafter out of GPU memory for the image encoder'
       @drafter.evict
@@ -249,7 +256,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # neither prefill nor decode.
       if @encode_images
         @encode_images = false
-        excluded(timings) { @images.encode(ids, pos) }
+        excluded(timings) { @images.encode(ids, pos) { timings&.advance_prompt(0) } }
       end
       restore_text(timings)
       return prefill_shared(ids, pos, stop, timings) if @share_drafter
