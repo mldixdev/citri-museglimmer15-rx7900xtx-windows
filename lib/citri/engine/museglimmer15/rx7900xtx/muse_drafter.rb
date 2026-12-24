@@ -190,12 +190,31 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       y
     end
 
-    def write_kv(layer, k, v, position)
-      kc, vc, blocks, ring = caches(layer)
-      # Rings as the target's sliding-window layers keep them.
-      ring_cache(v, blocks*32, ring, position, true, vc)
-      ring_cache(rotate(k, 'attn_k_norm', meta('attention.head_count_kv'), position), blocks*32, ring, position, false, kc)
+    # Writes each [layer, K, V] to its ring, kept as the target's
+    # sliding-window layers keep theirs, and returns the rotated queries q of
+    # the current layer (nil without). Only a K write depends on another of
+    # these ops, its rotation: the others run without barriers between them.
+    def write_kv(entries, position, q = nil)
+      from = @dispatches.size
+      rotated = entries.map do |layer, k, v|
+        @layer = layer
+        _, vc, blocks, ring = caches(layer)
+        ring_cache(v, blocks*32, ring, position, true, vc)
+        rotate(k, 'attn_k_norm', meta('attention.head_count_kv'), position)
+      end
+      queries = q && rotate(q, 'attn_q_norm', meta('attention.head_count'), position)
+      unjoin(from)
+      from = @dispatches.size
+      entries.zip(rotated) do |(layer, _, _), k|
+        kc, _, blocks, ring = caches(layer)
+        ring_cache(k, blocks*32, ring, position, false, kc)
+      end
+      unjoin(from)
+      queries
     end
+
+    # The ops from index FROM on run without barriers between them.
+    def unjoin(from) = @dispatches[from...-1].each { |op| op[3] = true }
 
     # Committed rows' target features become each layer's context K/V.
     def inject
@@ -206,11 +225,30 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       features = alloc(LAYERS*@emb)
       direct('muse_features', [@gather, features, @emb, *@sources], [(@emb+127)/128, LAYERS], BLOCK)
       g = input_norm(matrix('fc', features), nil, 'enc.output_norm').last
-      LAYERS.times do |layer|
+      # All layers' projections read the same input and run together.
+      entries = LAYERS.times.map do |layer|
         @layer = layer
-        write_kv(layer, matrix('attn_k', g), matrix('attn_v', g), @inject_position)
+        [layer, matrix('attn_k', g), matrix('attn_v', g)]
       end
+      write_kv(entries, @inject_position)
       @inject_last = @dispatches.last
+    end
+
+    # Op 0 in one workgroup per row (muse_norm), with the same results.
+    def norm(x, name, dim, heads = 1)
+      raise ArgumentError, "unsupported norm width #{dim}" unless heads == 1 && dim == @emb && (dim % 64).zero? && dim <= 8192
+      out = alloc(dim)
+      direct('muse_norm', [x, weight(name + '.weight').first, out, dim, @eps], 1, BLOCK)
+      out
+    end
+
+    # muse_verify_f16 reads the BF16 matrices' FP32 inputs, which need no
+    # quantization.
+    def matrix(name, x)
+      return super unless weight(name + '.weight')[1].type == 'BF16'
+      raise "#{name}'s input is quantized for another matrix" if @quantized.key?(x)
+      @quantized[x] = x
+      super.tap { @quantized.delete(x) }
     end
 
     def convolution(x, dynamic, side, residual = 0)
@@ -232,14 +270,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def build_layer(x, layer)
       inject if layer.zero?
       @layer = layer
-      heads, kvheads = meta('attention.head_count'), meta('attention.head_count_kv')
       n = norm(x, 'attn_norm', @emb)
       dynamic = matrix('attn_conv_proj', n)
       @conv_base = 'attn_conv_base'
       c = convolution(n, dynamic, 0)
       q, k, v = %w[attn_q attn_k attn_v].map { |name| matrix(name, c) }
-      write_kv(layer, k, v, @position)
-      out = matrix('attn_output', block_attention(rotate(q, 'attn_q_norm', heads, @position), layer))
+      out = matrix('attn_output', block_attention(write_kv([[layer, k, v]], @position, q), layer))
       h = convolution(out, dynamic, 1, x)
       n = norm(h, 'ffn_norm', @emb)
       dynamic = matrix('ffn_conv_proj', n)
