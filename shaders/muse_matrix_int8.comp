@@ -158,6 +158,33 @@ void load_tokens(out MAT(int8_t,gl_MatrixUseB) m,uint token,uint ks) {
 #endif
 }
 
+// One stage: CUR's words go to shared memory, the next stage's load into NEXT,
+// and the sums take CUR's products. A macro for each of a group's two stages:
+// AMD's Windows compiler does not unroll a loop over them, and its copies
+// between the two buffers cost registers and spills. The fetch is
+// unconditional (the last stage fetches itself again): around a branch the
+// compiler waits for the loads at the join.
+#ifdef FETCHFIRST
+#define FETCH_AND_STORE(S,CUR,NEXT) fetch(min((S)+1,stages-1),NEXT); store(S,CUR); barrier();
+#else
+#define FETCH_AND_STORE(S,CUR,NEXT) store(S,CUR); barrier(); fetch(min((S)+1,stages-1),NEXT);
+#endif
+#define RUN_STAGE(S,CUR,NEXT) { \
+    barrier(); \
+    FETCH_AND_STORE(S,CUR,NEXT) \
+    [[unroll]] for(uint ks=0;ks<STAGE/16;ks++) { \
+        MAT(int8_t,gl_MatrixUseB) xb[ACC_C]; \
+        [[unroll]] for(uint c=0;c<ACC_C;c++) load_tokens(xb[c],wave_token+16*c,ks); \
+        [[unroll]] for(uint r=0;r<2;r++) { \
+            MAT(int8_t,gl_MatrixUseA) wa; \
+            uvec4 q=CUR.own[r][ks/2]; \
+            uint x0=q[2*(ks%2)], x1=q[2*(ks%2)+1]; \
+            uint four[4]=uint[4](x0&0x0f0f0f0fu,(x0>>4)&0x0f0f0f0fu,x1&0x0f0f0f0fu,(x1>>4)&0x0f0f0f0fu); \
+            [[unroll]] for(uint e=0;e<4;e++) { i8vec4 v=unpack8(int(four[e])); wa[4*e]=v.x; wa[4*e+1]=v.y; wa[4*e+2]=v.z; wa[4*e+3]=v.w; } \
+            [[unroll]] for(uint c=0;c<ACC_C;c++) sums[r][c]=coopMatMulAdd(wa,xb[c],sums[r][c]); \
+        } \
+    } }
+
 void main() {
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID, tid=gl_LocalInvocationIndex;
     // Neighbouring workgroups share rows, so weight tiles mostly hit cache.
@@ -201,33 +228,8 @@ void main() {
         uint own_f[2]=even.own_factor;
         MAT(int32_t,gl_MatrixUseAccumulator) sums[2][ACC_C];
         [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<ACC_C;c++) sums[r][c]=MAT(int32_t,gl_MatrixUseAccumulator)(0);
-        [[unroll]] for(uint h=0;h<2;h++) {
-            uint s=2*g+h;
-            barrier();
-            // Unconditional (the last stage fetches itself again): around a
-            // branch the compiler waits for the loads at the join.
-#ifdef FETCHFIRST
-            if(h==0) fetch(min(s+1,stages-1),odd); else fetch(min(s+1,stages-1),even);
-            if(h==0) store(s,even); else store(s,odd);
-            barrier();
-#else
-            if(h==0) store(s,even); else store(s,odd);
-            barrier();
-            if(h==0) fetch(min(s+1,stages-1),odd); else fetch(min(s+1,stages-1),even);
-#endif
-            [[unroll]] for(uint ks=0;ks<STAGE/16;ks++) {
-                MAT(int8_t,gl_MatrixUseB) xb[ACC_C];
-                [[unroll]] for(uint c=0;c<ACC_C;c++) load_tokens(xb[c],wave_token+16*c,ks);
-                [[unroll]] for(uint r=0;r<2;r++) {
-                    MAT(int8_t,gl_MatrixUseA) wa;
-                    uvec4 q=h==0 ? even.own[r][ks/2] : odd.own[r][ks/2];
-                    uint x0=q[2*(ks%2)], x1=q[2*(ks%2)+1];
-                    uint four[4]=uint[4](x0&0x0f0f0f0fu,(x0>>4)&0x0f0f0f0fu,x1&0x0f0f0f0fu,(x1>>4)&0x0f0f0f0fu);
-                    [[unroll]] for(uint e=0;e<4;e++) { i8vec4 v=unpack8(int(four[e])); wa[4*e]=v.x; wa[4*e+1]=v.y; wa[4*e+2]=v.z; wa[4*e+3]=v.w; }
-                    [[unroll]] for(uint c=0;c<ACC_C;c++) sums[r][c]=coopMatMulAdd(wa,xb[c],sums[r][c]);
-                }
-            }
-        }
+        RUN_STAGE(2*g,even,odd)
+        RUN_STAGE(2*g+1,odd,even)
         // The group's factors, read once for all of the wave's tokens.
         vec2 f[2][8];
         [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint i=0;i<8;i++) f[r][i]=unpackHalf2x16(subgroupShuffle(own_f[r],2*i+lane/16));

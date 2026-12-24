@@ -82,7 +82,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
@@ -179,7 +179,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @words = (@words + 15) & ~15 unless @owner || @weights.key?(@layer ? "blk.#{@layer}.#{name}" : name)
       super
     end
-    WAVE32 = (%w[muse_rows8_head muse_verify_rows8_head tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
+    WAVE32 = (%w[muse_rows8_head muse_verify_rows8_head tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -204,7 +204,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # The kernels that fuse a gate and up pair's SwiGLU and the statistics of
     # its quantization.
-    SWIGLU_KERNELS = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_int8_64' => 'muse_matrix_swiglu_64', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu' }.freeze
+    SWIGLU_KERNELS = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_int8_64' => 'muse_matrix_swiglu_64', 'muse_matrix_int8_64_amd' => 'muse_matrix_swiglu_64_amd', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu' }.freeze
 
     # A projection's path in prompt schedules: :verify_f16, :verify
     # (schedule_verify_projection), :partial, :tile (the generic tiles), or
@@ -222,7 +222,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         raise 'gate and up need the same format' unless [0, first].include?(second)
         return :verify if @batch.between?(2, 16)
         raise ArgumentError, "prompt batches must be at most 16 tokens or a multiple of 128, not #{@batch}" unless (@batch % 128).zero? && (rows % 128).zero?
-        return MuseGlimmer.matrix_rows == 64 ? 'muse_matrix_int8_64' : 'muse_matrix_int8'
+        return MuseGlimmer.matrix_kernel
       end
       # muse_verify_rows reads every compact format (gate and up sharing
       # one) for up to eight rows.
@@ -257,27 +257,35 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # RADV_ID: VK_DRIVER_ID_MESA_RADV. From Mesa 25.3, RADV runs shaders that
     # use shared memory in CU mode (dd2f34c7772) instead of WGP mode.
+    # AMD_ID: VK_DRIVER_ID_AMD_PROPRIETARY, the Windows driver.
     RADV_ID = 3
+    AMD_ID = 1
     CU_MODE_MESA = (25 << 22) | (3 << 12)
 
-    # Whether this process's Vulkan driver, which is the same for every AMD
-    # GPU it opens, runs prompt kernels in CU mode.
-    def self.cu_mode?
-      return @cu_mode unless @cu_mode.nil?
-      @cu_mode = begin
-        id, version = Compute.driver(nil)
-        id == RADV_ID && version >= CU_MODE_MESA
+    # This process's Vulkan driver ID and version, which are the same for
+    # every AMD GPU it opens.
+    def self.driver
+      @driver ||= begin
+        Compute.driver(nil)
       rescue ArgumentError, RuntimeError
-        false
+        [nil, 0]
       end
     end
 
-    # The int8 matrix kernel's rows per workgroup. In CU mode the 64-row tile
+    # Whether the driver runs prompt kernels in CU mode.
+    def self.cu_mode? = driver.first == RADV_ID && driver.last >= CU_MODE_MESA
+
+    # The int8 matrix kernel for prompt batches. In CU mode the 64-row tile
     # with its staging options is faster, else the 128-row tile (Python
     # prefill on an RX 7900 XTX, 64 against 128 rows: 879 against 1,308
     # tokens/s on Mesa 25.2.8, 1,181 against 1,167 on 25.3.0, 1,192 against
-    # 1,171 on 26.2.4).
-    def self.matrix_rows = @matrix_rows ||= cu_mode? ? 64 : 128
+    # 1,171 on 26.2.4). With AMD's Windows driver (Adrenalin 26.11.2), ffn_gate
+    # for 512 tokens takes 1.67 ms with the 128-row tile and 1.49 ms with the
+    # 64-row one.
+    def self.matrix_kernel
+      return 'muse_matrix_int8_64' if cu_mode?
+      driver.first == AMD_ID ? 'muse_matrix_int8_64_amd' : 'muse_matrix_int8'
+    end
 
     # Whether prompt batches of more than 16 tokens build their attention
     # queries in registers too (the _short kernels, REGISTER_QUERIES), as #2
@@ -313,7 +321,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         args = args.dup
         args[0] = expanded_codes(args[1], args[3])
       end
-      tile = shader == 'muse_matrix_int8_64' ? 64 : 128
+      tile = shader.start_with?('muse_matrix_int8_64') ? 64 : 128
       if second.zero?
         @prompt_dispatches << [matrix, args.pack('L16'), rows/tile, @batch/128]
         @expanded_until = @prompt_dispatches.size
