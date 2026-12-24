@@ -5,7 +5,7 @@ Gem::Specification.new do |s|
   s.version = '0.3.6'
   s.summary = 'Citri engine for Muse Glimmer 1.5 on the Radeon RX 7900 XTX (Vulkan, RDNA3)'
   s.description = 'Installing builds the engine: it fetches the pinned llama.cpp commit and needs Git, CMake, ' \
-                  'C and C++ compilers with OpenMP, Vulkan headers and loader, and glslc.'
+                  'C and C++ compilers with OpenMP, Vulkan headers and loader, libwebp, and glslc.'
   s.authors = ['Kazuho Oku']
   s.license = 'MIT'
   s.homepage = 'https://github.com/kazuho/citri-museglimmer15-rx7900xtx'

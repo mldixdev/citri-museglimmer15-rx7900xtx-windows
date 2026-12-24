@@ -314,7 +314,11 @@ int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSI
             VkDeviceSize limit = budget.heapBudget[h] ? budget.heapBudget[h] : mem.memoryProperties.memoryHeaps[h].size;
             VkDeviceSize used = budget.heapUsage[h];
 #ifdef _WIN32
-            if (used_by_all(gpu, &used)) limit = mem.memoryProperties.memoryHeaps[h].size - WINDOWS_RESERVE;
+            VkDeviceSize size = mem.memoryProperties.memoryHeaps[h].size;
+            static int warned;
+            if (size <= WINDOWS_RESERVE) continue; // without Resizable BAR, what the CPU sees of the memory
+            if (used_by_all(gpu, &used)) limit = size - WINDOWS_RESERVE;
+            else if (!warned++) fprintf(stderr, "warning: Windows does not say how much GPU memory is in use; other programs' is not counted\n");
 #endif
             VkDeviceSize left = limit > used ? limit - used : 0;
             if (left > *bytes) *bytes = left;

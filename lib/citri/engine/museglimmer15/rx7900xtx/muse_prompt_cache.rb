@@ -56,10 +56,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # RX 7900 XTX) and some room for other processes.
     MARGIN = 100 * 2**20
     # With less than this left, the image encoder closes once it has read a
-    # request's images, which costs the next image about 0.7 s: a desktop's
-    # programs take what is left, and for them Windows would move part of the
-    # model to system memory.
-    ENCODER_SPARE = 2 * 2**30
+    # request's images, which costs the next image about 0.7 s. On Windows: a
+    # desktop's programs take what is left, and for them Windows would move
+    # part of the model to system memory.
+    ENCODER_SPARE = Gem.win_platform? ? 2 * 2**30 : 0
     # Chosen context sizes are multiples of this, and at least this.
     STEP = 4096
 
@@ -255,11 +255,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # The images prefill will reach, encoded before it starts, since the
       # encoder may take the drafter's memory (make_room). Encoding is
       # neither prefill nor decode.
-      if @encode_images
-        @encode_images = false
-        excluded(timings) { @images.encode(ids, pos) { timings&.advance_prompt(0) } }
+      begin
+        if @encode_images
+          @encode_images = false
+          excluded(timings) { @images.encode(ids, pos) { timings&.advance_prompt(0) } }
+        end
+      ensure
+        # Also when the client leaves meanwhile: another program could take
+        # the memory before the next request.
+        restore_text(timings)
       end
-      restore_text(timings)
       return prefill_shared(ids, pos, stop, timings) if @share_drafter
       window = self.window
       # Everything before this suffix falls out of the drafter's sliding window.
