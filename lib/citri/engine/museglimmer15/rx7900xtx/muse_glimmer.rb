@@ -91,7 +91,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8 muse_rows2_amd muse_rows4_amd muse_rows8_amd].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8 muse_rows2_amd muse_rows4_amd muse_rows8_amd muse_verify_int8_amd muse_verify_swiglu_amd].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
@@ -188,7 +188,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @words = (@words + 15) & ~15 unless @owner || @weights.key?(@layer ? "blk.#{@layer}.#{name}" : name)
       super
     end
-    WAVE32 = (%w[muse_rows2_amd muse_rows4_amd muse_rows8_amd muse_rows8_head muse_verify_rows8_head tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
+    WAVE32 = (%w[muse_rows2_amd muse_rows4_amd muse_rows8_amd muse_verify_int8_amd muse_verify_swiglu_amd muse_rows8_head muse_verify_rows8_head tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -299,10 +299,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       driver.first == AMD_ID ? 'muse_matrix_int8_64_amd' : 'muse_matrix_int8'
     end
 
-    # Whether verification's projections by one matrix (all but gate and up)
-    # run on muse_rows_steps, which has muse_rows' results. With AMD's Windows
-    # driver, an eight-row verification at 2,000 positions takes 19.6 ms
-    # instead of 23.0. CITRI_MUSE_STEPS=0 keeps muse_rows.
+    # Whether verification and the drafter's block run on the kernels
+    # arranged for AMD's Windows driver: up to eight rows on muse_rows_steps,
+    # which has muse_rows' results (but gate and up, faster in muse_rows), and
+    # sixteen on muse_verify_steps. CITRI_MUSE_STEPS=0 keeps muse_rows and
+    # muse_verify_int8.
     def self.steps? = driver.first == AMD_ID && ENV['CITRI_MUSE_STEPS'] != '0'
 
     # Whether prompt batches of more than 16 tokens build their attention
@@ -396,7 +397,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # muse_verify_int8's matrix products are faster. CITRI_MUSE_VERIFY_ROWS=0
       # selects muse_verify_int8 throughout.
       rows_kernel = rows_tokens && "#{strips ? 'muse_rows' : 'muse_verify_rows'}#{'_swiglu' unless second.zero?}#{rows_tokens}"
-      rows_kernel += '_amd' if rows_kernel && strips && second.zero? && packed.positive? && MuseGlimmer.steps?
+      steps = strips && packed.positive? && MuseGlimmer.steps?
+      rows_kernel += '_amd' if rows_kernel && second.zero? && steps
       rows_groups = rows/(strips ? 32 : 8)
       if second.zero?
         params[10] = @peak_of.fetch(args[1], 0)
@@ -404,7 +406,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           @prompt_dispatches << [prompt_kernel(rows_kernel, [first, packed]), params.pack('L16'), rows_groups, 1]
           return
         end
-        @prompt_dispatches << [prompt_kernel('muse_verify_int8', [first, packed]), params.pack('L16'), rows/16, 1]
+        kernel, tile = steps ? ['muse_verify_int8_amd', 32] : ['muse_verify_int8', 16]
+        @prompt_dispatches << [prompt_kernel(kernel, [first, packed]), params.pack('L16'), rows/tile, 1]
         return
       end
       sequence = prompt_operations
@@ -418,11 +421,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # clears it for the next layer.
       peaks = @verify_peaks.fetch(rows)
       params[10] = peaks
-      @prompt_dispatches << [prompt_kernel(rows_kernel || 'muse_verify_swiglu', [first, packed]), params.pack('L16'), rows_kernel ? rows_groups : rows/8, 1]
+      kernel, groups = rows_kernel ? [rows_kernel, rows_groups] : steps ? ['muse_verify_swiglu_amd', rows/16] : ['muse_verify_swiglu', rows/8]
+      @prompt_dispatches << [prompt_kernel(kernel, [first, packed]), params.pack('L16'), groups, 1]
       @fused_stats[stats_op[2].object_id] = [stats_op[2][6], peaks, :peak]
     end
 
     def pack_fields(qx, width) = @packed.key?(qx) ? [qx, @packed[qx], width] : []
+
+    # The kernels arranged for AMD's Windows driver load the activations (the
+    # second parameter) in vectors of four words.
+    def check_activations(dispatches)
+      dispatches.each do |kernel, params, *|
+        raise 'unaligned activations' if @prompt_kernels.key(kernel)&.first&.end_with?('_amd') && (params.unpack1('L', offset: 4) % 4).nonzero?
+      end
+    end
 
     # The token count of the muse_rows or muse_verify_rows kernel for the
     # batch, or nil where muse_verify_int8 runs.

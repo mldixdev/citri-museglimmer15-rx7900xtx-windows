@@ -131,6 +131,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def record_grids(ctx, dispatches)
+      check_activations(dispatches)
       dispatches.each { |kernel, params, groups, n, independent| record_grid(ctx, kernel, params, groups, n, independent) }
     end
 

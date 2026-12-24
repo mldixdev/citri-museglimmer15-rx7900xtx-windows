@@ -1,0 +1,155 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_control_flow_attributes : require
+// muse_verify_int8 arranged for AMD's Windows driver: the same products,
+// parameters and layouts, for Q4_K strips and activations that lie together
+// (`packed`). Partial sums add up in another order, so results may differ in
+// their last bits.
+//
+// Weights stream at about 890 GB/s on an RX 7900 XTX if nothing else runs, and
+// what a dispatch loses against that is mostly its end, when some waves are
+// done and the rest cannot keep the memory busy. (The oldest waves of a
+// compute unit go first, so the youngest end last.) Hence:
+// - A wave has two tiles of sixteen rows, which share the activations'
+//   loads, and every wave of a dispatch fits the card at once: a second
+//   batch of them would run on its own at the end.
+// - Lanes 16..31 load the rows of lanes 0..15 again (the A operand repeats
+//   them there) rather than another block to exchange. That costs 3% of the
+//   streaming rate, but exchanging cost more.
+// - The work comes in steps of BLOCKS blocks of 32 columns, each under a
+//   condition that always holds, which the compiler cannot know; else it
+//   merges the steps and spreads their loads (see muse_rows_steps).
+// - The words of an A operand are filled in the order 2, 3, 1, 0. In the
+//   plain order that compiler builds word 1 from 16-bit halves, four
+//   instructions instead of one.
+//
+// One matrix: a workgroup owns 32 rows, and its eight waves take alternate
+// groups of 256 columns, whose sums add up in wave order.
+//
+// SWIGLU: a workgroup is one wave and owns sixteen outputs, silu(gate)*up:
+// one tile of gate rows (weights a) and one of up rows (weights b), over all
+// the columns, so that nothing is left to add up at the end. Token t's
+// absolute maximum goes to slot g%64 of its 64 (float bits at p.stats+64t+
+// slot) by an atomic maximum. Otherwise a nonzero p.stats holds such maxima,
+// which the first workgroup clears for the next use.
+//
+// On that card with Adrenalin 26.11.2, sixteen tokens take 0.087 ms on
+// ffn_down instead of 0.098, and 0.171 on the gate and up instead of 0.197.
+#ifdef SWIGLU
+#define WAVES 1
+#define BLOCKS 2
+#else
+#define WAVES 8
+#define BLOCKS 1
+#endif
+#define TILES 2
+layout(local_size_x=32*WAVES) in;
+layout(constant_id=1) const uint packed=0;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=0,std430) restrict readonly buffer Words { uint words[]; };
+// Weight tensors start 16-word aligned, and p.qx is a multiple of four words.
+layout(binding=0,std430) restrict readonly buffer Quads { uvec4 quads[]; };
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,stats,stats_stride,tokens; } p;
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+#define ACC(T) MAT(T,gl_MatrixUseAccumulator)
+#define STEP if(p.rows!=0)
+// The waves' partial sums; before that, the numbers that check the layout.
+shared uint part[WAVES*TILES*256];
+
+int sum4(uvec4 v) { return int(v.x)+int(v.y)+int(v.z)+int(v.w); }
+
+void fill(inout MAT(int8_t,gl_MatrixUseA) a,uint word,uint codes) {
+    i8vec4 v=unpack8(int(codes));
+    a[4*word]=v.x; a[4*word+1]=v.y; a[4*word+2]=v.z; a[4*word+3]=v.w;
+}
+
+void main() {
+    // Element i of an accumulator is row 2i+upper of its tile, for token
+    // `row`; an A operand has tile row `row`, a B operand token `row`.
+    uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID, upper=lane/16, row=lane%16;
+    uint blocks=p.cols/32, groups=blocks/8;
+
+    for(uint i=gl_LocalInvocationIndex;i<256;i+=32*WAVES) part[i]=i;
+    barrier();
+    bool expected;
+    {
+        ACC(int32_t) index;
+        coopMatLoad(index,part,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        bool ok=packed!=0 && index.length()==8;
+        for(uint i=0;i<8 && ok;i++) ok=uint(index[i])==(2*i+upper)*16+row;
+        expected=subgroupAll(ok);
+    }
+
+    uint at[TILES];
+#ifdef SWIGLU
+    at[0]=p.a+gl_WorkGroupID.x*(blocks*66);
+    at[1]=p.b+gl_WorkGroupID.x*(blocks*66);
+#else
+    at[0]=p.a+gl_WorkGroupID.x*2*(blocks*66);
+    at[1]=at[0]+blocks*66;
+#endif
+    ACC(float) acc[TILES];
+    [[unroll]] for(uint m=0;m<TILES;m++) acc[m]=ACC(float)(0.0);
+    for(uint g=wave;g<groups;g+=WAVES) {
+        ACC(int32_t) sums[TILES];
+        [[unroll]] for(uint m=0;m<TILES;m++) sums[m]=ACC(int32_t)(0);
+        // Group g's codes, sixteen columns by sixteen, then the sums of each
+        // token's eight blocks.
+        uint group_at=p.qx+g*1152;
+        [[unroll]] for(uint b=0;b<8;b+=BLOCKS) STEP {
+            uvec4 q[BLOCKS][TILES];
+            MAT(int8_t,gl_MatrixUseB) x[2*BLOCKS];
+            [[unroll]] for(uint n=0;n<BLOCKS;n++) [[unroll]] for(uint m=0;m<TILES;m++) q[n][m]=quads[at[m]/4+(8*g+b+n)*16+row];
+            [[unroll]] for(uint k=0;k<2*BLOCKS;k++) coopMatLoad(x[k],w,group_at+(2*b+k)*64,4,gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for(uint k=0;k<2*BLOCKS;k++) [[unroll]] for(uint m=0;m<TILES;m++) {
+                uvec2 codes=k%2==0 ? q[k/2][m].xy : q[k/2][m].zw;
+                uvec2 low=codes&0x0f0f0f0fu, high=(codes>>4)&0x0f0f0f0fu;
+                MAT(int8_t,gl_MatrixUseA) a;
+                fill(a,2,low.y); fill(a,3,high.y); fill(a,1,high.x); fill(a,0,low.x);
+                sums[m]=coopMatMulAdd(a,x[k],sums[m]);
+            }
+        }
+        uint factors[TILES][8];
+        [[unroll]] for(uint m=0;m<TILES;m++) [[unroll]] for(uint i=0;i<8;i++) factors[m][i]=words[at[m]+blocks*64+16*g+2*i+upper];
+        uint total_at=(group_at+1024)/4+2*row;
+        float total=float(sum4(quads[total_at])+sum4(quads[total_at+1]));
+        [[unroll]] for(uint m=0;m<TILES;m++) [[unroll]] for(uint i=0;i<8;i++) {
+            vec2 f=unpackHalf2x16(factors[m][i]);
+            acc[m][i]=fma(f.x,float(sums[m][i]),fma(f.y,total,acc[m][i]));
+        }
+    }
+
+    float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
+#ifdef SWIGLU
+    float scale=uintBitsToFloat(words[p.qx+groups*1152+row]), peak=0;
+    [[unroll]] for(uint i=0;i<8;i++) {
+        float gate=acc[0][i]*scale+poison, up=acc[1][i]*scale;
+        float h=gate/(1.0+exp(-gate))*up;
+        peak=max(peak,abs(h));
+        if(row<p.tokens) w[p.outvec+row*p.rows+gl_WorkGroupID.x*16+2*i+upper]=floatBitsToUint(h);
+    }
+    peak=max(peak,subgroupShuffleXor(peak,16));
+    if(upper==0 && row<p.tokens) atomicMax(w[p.stats+64*row+gl_WorkGroupID.x%64],floatBitsToUint(peak));
+#else
+    barrier();
+    [[unroll]] for(uint m=0;m<TILES;m++) [[unroll]] for(uint i=0;i<8;i++) part[((wave*TILES+m)*16+row)*16+2*i+upper]=floatBitsToUint(acc[m][i]);
+    barrier();
+    if(p.stats!=0 && gl_WorkGroupID.x==0 && wave==WAVES-1) for(uint i=lane;i<64*p.tokens;i+=32) w[p.stats+i]=0;
+    // Wave t adds up and writes tokens t and t+8, a row in each lane.
+    [[unroll]] for(uint t=0;t<16;t+=WAVES) {
+        uint token=t+wave, out_row=gl_WorkGroupID.x*32+lane;
+        if(token>=p.tokens) return;
+        float sum=0;
+        [[unroll]] for(uint u=0;u<WAVES;u++) sum+=uintBitsToFloat(part[((u*TILES+upper)*16+token)*16+row]);
+        float v=sum*uintBitsToFloat(words[p.qx+groups*1152+token])+poison;
+        if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+token*p.rows+out_row]);
+        w[p.outvec+token*p.rows+out_row]=floatBitsToUint(v);
+    }
+#endif
+}
