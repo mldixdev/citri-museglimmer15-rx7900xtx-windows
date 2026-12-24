@@ -183,7 +183,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       super
       @verify.each_value do |schedule|
         schedule[1] = schedule[1].unpack('L*').map(&resolve).pack('L*')
-        schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+        schedule.last.each do |op|
+          op[1] = op[1].unpack('L*').map(&resolve).pack('L*')
+          # muse_rows_steps loads the activations in vectors of four words.
+          raise 'unaligned activations' if @prompt_kernels.key(op[0])&.first&.end_with?('_amd') && (op[1].unpack('L2').last % 4).nonzero?
+        end
       end
     end
 
