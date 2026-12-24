@@ -201,7 +201,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @vram = VRAMCounter.new(Compute.pci_address(@target.context))
         @images.gpu = [@vram.address, Compute.device_name(@target.context)]
         @images.gate = method(:make_room)
-        @images.memory_short = -> { !@released && Compute.vram_available(@gpu_index) < ENCODER_SPARE }
+        # With the drafter out, the encoder has its place.
+        @images.memory_short = -> { @released || Compute.vram_available(@gpu_index) < ENCODER_SPARE }
       end
     end
 

@@ -26,7 +26,7 @@ task native: :submodule do
   end
   # A Windows DLL must link Ruby's import library.
   options << "-DRUBY_LIBRARY=#{File.join(RbConfig::CONFIG.fetch('libdir'), RbConfig::CONFIG.fetch('LIBRUBY'))}" if WINDOWS
-  # CITRI_VISION_GPU=0 builds without ggml's Vulkan backend: images are then encoded on the CPU.
+  # CITRI_VISION_GPU=0 builds without ggml's Vulkan backend, which takes most of the build's time, for --vision-device cpu.
   options << '-DCITRI_VISION_GPU=OFF' if ENV['CITRI_VISION_GPU'] == '0'
   sh 'cmake', '-S', 'ext/citri/engine/museglimmer15/rx7900xtx', '-B', NATIVE_BUILD, '-DCMAKE_BUILD_TYPE=Release', '-DGGML_NATIVE=ON',
      "-DRUBY_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyhdrdir')}",

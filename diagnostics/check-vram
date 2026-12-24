@@ -1,0 +1,30 @@
+#!/usr/bin/env ruby
+# Check Compute.vram_available: what an arena takes leaves the free VRAM, as
+# this process and as another one see it, and comes back once it is freed.
+require 'rbconfig'
+library = File.expand_path('../lib/citri/engine/museglimmer15/rx7900xtx/compute', __dir__)
+require_relative library
+vk = Citri::Engine::MuseGlimmer15::RX7900XTX::Compute
+shader = File.expand_path('../build/prepare.spv', __dir__)
+mib = 1 << 20
+arena = 1024 * mib
+slack = 64 * mib # other programs' allocations meanwhile
+failures = 0
+check = lambda do |label, bytes, expected|
+  ok = (bytes-expected).abs <= slack
+  puts "#{ok ? 'ok  ' : 'FAIL'} #{label}: #{bytes / mib} MiB (expected #{expected / mib})"
+  failures += 1 unless ok
+end
+elsewhere = lambda do
+  code = 'require ARGV[0]; print Citri::Engine::MuseGlimmer15::RX7900XTX::Compute.vram_available(nil)'
+  Integer(IO.popen([RbConfig.ruby, '-e', code, library], &:read))
+end
+before = vk.vram_available(nil)
+puts "free before: #{before / mib} MiB"
+vk.open(arena, shader) do |ctx, _|
+  vk.check(vk.upload(ctx))
+  check.call('this process counts its own arena', before - vk.vram_available(nil), arena)
+  check.call('another process counts it too', before - elsewhere.call, arena)
+end
+check.call('it comes back', before - vk.vram_available(nil), 0)
+exit(failures.zero? ? 0 : 1)

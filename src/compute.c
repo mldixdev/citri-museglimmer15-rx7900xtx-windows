@@ -3,6 +3,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <pdh.h>
+#endif
 
 #define MAX_TIMESTAMPS 8192
 #define EXTRA_COMMANDS 29  /* modes 2..30, including wide prompt tails */
@@ -252,9 +256,41 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
     return VK_ERROR_INITIALIZATION_FAILED;
 }
 
+#ifdef _WIN32
+/* What Windows leaves out of the memory it budgets: a process that fills the
+ * card gets the heap less this and less what the others use. Past that, the
+ * processes start to swap each other's memory out. */
+#define WINDOWS_RESERVE (512ull << 20)
+
+/* Windows' count of what all processes use of the GPU's own memory. AMD's
+ * driver counts only what the asking VkInstance allocated, and its budget
+ * does not say how much of it others hold. */
+static int used_by_all(VkPhysicalDevice gpu, uint64_t *bytes) {
+    VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
+    vkGetPhysicalDeviceProperties2(gpu, &props);
+    if (!id.deviceLUIDValid) return 0;
+    LUID luid;
+    memcpy(&luid, id.deviceLUID, sizeof(luid));
+    char path[128];
+    snprintf(path, sizeof(path), "\\GPU Adapter Memory(luid_0x%08lX_0x%08lX_phys_0)\\Dedicated Usage",
+             (unsigned long)luid.HighPart, (unsigned long)luid.LowPart);
+    PDH_HQUERY query;
+    PDH_HCOUNTER counter;
+    PDH_FMT_COUNTERVALUE value;
+    if (PdhOpenQueryA(NULL, 0, &query) != ERROR_SUCCESS) return 0;
+    int found = PdhAddEnglishCounterA(query, path, 0, &counter) == ERROR_SUCCESS &&
+                PdhCollectQueryData(query) == ERROR_SUCCESS &&
+                PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, NULL, &value) == ERROR_SUCCESS;
+    PdhCloseQuery(query);
+    if (found) *bytes = (uint64_t)value.largeValue;
+    return found;
+}
+#endif
+
 /* The device-local memory this process may still allocate on the GPU that
- * citri_create would pick (the memory budget less this process's usage, in
- * the largest device-local heap), before any arena exists. */
+ * citri_create would pick, in the largest device-local heap: the memory
+ * budget less this process's usage, or on Windows what no process uses. */
 int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]) {
     error[0] = 0;
     *bytes = 0;
@@ -273,7 +309,11 @@ int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSI
         for (uint32_t h = 0; h < mem.memoryProperties.memoryHeapCount; ++h) {
             if (!(mem.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
             VkDeviceSize limit = budget.heapBudget[h] ? budget.heapBudget[h] : mem.memoryProperties.memoryHeaps[h].size;
-            VkDeviceSize left = limit > budget.heapUsage[h] ? limit - budget.heapUsage[h] : 0;
+            VkDeviceSize used = budget.heapUsage[h];
+#ifdef _WIN32
+            if (used_by_all(gpu, &used)) limit = mem.memoryProperties.memoryHeaps[h].size - WINDOWS_RESERVE;
+#endif
+            VkDeviceSize left = limit > used ? limit - used : 0;
             if (left > *bytes) *bytes = left;
         }
     }
