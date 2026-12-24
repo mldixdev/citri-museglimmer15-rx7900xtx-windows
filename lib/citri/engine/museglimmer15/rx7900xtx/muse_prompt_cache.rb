@@ -264,18 +264,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         begin
           timings&.advance_prompt(n)
         rescue Cancelled
-          # The drafter may have skipped the prefix of this segment.
-          if @drafter
-            @target.rewind(0, nil)
-            @drafter.rewind(nil)
-            self.checkpoints = {}
-          end
+          back_to_checkpoint if @drafter
           raise
         end
         next unless @drafter
         from = [tail, first].max
         @drafter.inject(from, from-first, first+n-from) if first+n > from
       end
+    end
+
+    # Within a segment, the drafter may lack features of its prefix: a
+    # cancelled prefill goes back to where both were last saved.
+    def back_to_checkpoint
+      join_pending_snapshot
+      position = @checkpoints.keys.max || 0
+      restore(position, @checkpoints[position])
     end
 
     # With a shared region the drafter is out: the segment's rows that its
@@ -296,9 +299,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         begin
           timings&.advance_prompt(n)
         rescue Cancelled
-          @target.rewind(0, nil)
-          @drafter.rewind(nil)
-          self.checkpoints = {}
+          back_to_checkpoint
           raise
         end
         from = [tail, first].max
