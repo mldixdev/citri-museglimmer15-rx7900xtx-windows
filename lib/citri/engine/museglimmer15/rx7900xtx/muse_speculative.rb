@@ -179,6 +179,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           good, next_id, sampling = DFlash2.accept(proposals, rows, sampling, rng)
           path = (0..good).to_a
         end
+        # The answer ends at an end token or at the limit. Rows accepted from
+        # there on would stay in the cache, and the next turn's prompt could
+        # not extend it.
+        last = (1...path.size).find { |i| i == limit-emitted || Vocab.eog?(vocab, ids[path[i]]) }
+        path, next_id = path.first(last), ids[path[last]] if last
         v.commit(path)
         t = clock.call
         d.inject_path(pos, path)

@@ -7,13 +7,13 @@ class DraftTreeTest < Minitest::Test
   M = Citri::Engine::MuseGlimmer15::RX7900XTX
   D = M::DFlash2
   VOCAB = 40
-  M::Vocab.define_singleton_method(:eog?) { |_vocab, _id| false }
+  M::Vocab.define_singleton_method(:eog?) { |_vocab, id| DraftTreeTest.ends.include?(id) }
 
   # The next token's logits depend on the last three tokens, so that a row
   # computed for the wrong path shows. A higher sharpness makes the drafter
   # surer.
   class << self
-    attr_accessor :sharpness
+    attr_accessor :sharpness, :ends
     def logits(history)
       a, b, c = history.last(3)
       noise = Random.new(((a*1009+b)*1009+c)*7+1)
@@ -22,6 +22,7 @@ class DraftTreeTest < Minitest::Test
     end
   end
   self.sharpness = 1
+  self.ends = []
 
   def self.row(history)
     values = logits(history)
@@ -160,6 +161,31 @@ class DraftTreeTest < Minitest::Test
     out, target, = decode(0.0, 200, capacity: capacity)
     assert_equal greedy(out.size), out
     assert_equal [16, 8, 1], target.widths.keys
+  end
+
+  # The target keeps the answer and nothing after it, so that the next turn's
+  # prompt extends what is cached. An end token is not part of the answer,
+  # and the last token before the limit has no K/V yet.
+  def test_nothing_past_the_answer_is_committed
+    past = Hash.new(0)
+    %w[1 0].each do |trees|
+      ENV['CITRI_DRAFT_TREE'] = trees
+      40.times do |seed|
+        [[[seed%VOCAB], 400], [[], 20+seed]].each do |ends, limit|
+          DraftTreeTest.ends = ends
+          out, target, = decode(1.0, limit, seed: seed)
+          answer = [3, 5, 8] + out
+          answer.pop if out.size == limit
+          assert_equal [trees, answer], [trees, target.tokens]
+          past[[trees, ends.any?]] += 1 if out.size > 8
+        end
+      end
+    end
+    assert_equal 4, past.size
+    past.each_value { |n| assert_operator n, :>, 10 }
+  ensure
+    ENV.delete('CITRI_DRAFT_TREE')
+    DraftTreeTest.ends = []
   end
 
   # Each row's penalties apply to its own path's tokens, as in a chain of
