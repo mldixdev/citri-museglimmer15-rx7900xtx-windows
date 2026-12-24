@@ -50,6 +50,13 @@ class MuseSamplingTest < Minitest::Test
         tracked = settings.for_generation(:vocab, [])
         temperatures = [10, 11, 1, 13, 13, 2, 4, 10, 12, 1, 13].map { |id| tracked = tracked.after_token(id); tracked.temperature }
         assert_equal [0.8, 0.8, 0.4, 0.4, 0.4, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8], temperatures
+        # A draft runs ahead of what is accepted: its settings are its own.
+        start = settings.for_generation(:vocab, [])
+        header = start.after_token(10)
+        header.after_token(11).after_token(1)
+        assert_equal [0.8, 0.8], [start.temperature, header.temperature]
+        assert_equal 0.8, header.after_token(12).after_token(1).temperature
+        assert_equal 0.4, header.after_token(11).after_token(1).temperature
       end
     end
     same = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseSampling.new(model: MODEL, temperature: 0.4, reasoning_temperature: 0.4)

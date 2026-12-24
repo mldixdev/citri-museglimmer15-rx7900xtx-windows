@@ -78,8 +78,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       self
     end
 
-    def after_token(id)
-      return self unless @vocab
+    # The settings after a token. The receiver keeps its own, since a draft
+    # runs ahead of what is accepted.
+    def after_token(id) = @vocab ? dup.advance(id) : self
+
+    protected def advance(id)
       case @marks[id]
       when '<|message|>'
         @temperature = @header&.match?(/\bto=self\b/) ? @reasoning_temperature : @answer_temperature
@@ -88,7 +91,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @temperature = @answer_temperature
         @header = +''
       else
-        @header << Vocab.piece(@vocab, id) if @header
+        @header += Vocab.piece(@vocab, id) if @header
       end
       self
     end
