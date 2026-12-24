@@ -39,7 +39,11 @@ layout(binding=0,std430) readonly buffer HalfArena { float16_t halves[]; };
 // sees in such a cache; batch: tokens whose keys are in the cache. Rows past
 // the batch repeat its last token, and their partials go unused.
 // noncausal: rows also see later positions (the DFlash2 drafter's block).
-layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch,noncausal; } p;
+// depth, ancestors: the rows of a short batch (REGISTER_QUERIES) may form a
+// tree of alternatives. pos then gives consecutive cache slots, depth each
+// row's own position, and ancestors the batch rows it sees, as bits; 0 for
+// other batches.
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch,noncausal,depth,ancestors; } p;
 #define DIM 128
 #define KEYS 32
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
@@ -60,6 +64,9 @@ shared uint staged[KEYS*KEY_STRIDE+DIM*VALUE_STRIDE];
 shared float16_t layout_probe[256];
 
 uint last, last_slot, last_ring_slot, wrap_base;
+#ifdef REGISTER_QUERIES
+uint tree_base, tree_rows;
+#endif
 uint position_of(uint slot) {
     if(p.ring==0) return slot;
     return slot<=last_ring_slot ? slot+wrap_base : slot+wrap_base-p.ring;
@@ -67,6 +74,9 @@ uint position_of(uint slot) {
 bool visible(uint slot,uint pos) {
     if(slot>last_slot) return false;
     uint at=position_of(slot);
+#ifdef REGISTER_QUERIES
+    if(p.ancestors!=0 && at>=tree_base) return ((tree_rows>>(at-tree_base))&1u)!=0;
+#endif
     if(at>pos) return p.noncausal!=0;
     return p.ring==0 || pos-at<p.window;
 }
@@ -228,7 +238,14 @@ void main() {
 #endif
 
     // This lane's token, and its half of each 16-key tile.
-    uint token_pos=w[p.pos+min(token0+column_token,p.batch-1)], half_row=lane/16;
+    uint token_row=min(token0+column_token,p.batch-1), half_row=lane/16;
+#ifdef REGISTER_QUERIES
+    uint token_pos=w[(p.ancestors!=0 ? p.depth : p.pos)+token_row];
+    tree_base=w[p.pos];
+    tree_rows=p.ancestors!=0 ? w[p.ancestors+token_row] : 0;
+#else
+    uint token_pos=w[p.pos+token_row];
+#endif
     float scale=inversesqrt(float(DIM));
     float mx=-1.0/0.0, sum=0;
     MAT(float,gl_MatrixUseAccumulator) acc[8];

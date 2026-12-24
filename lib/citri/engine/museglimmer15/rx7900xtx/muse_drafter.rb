@@ -120,13 +120,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def meta(key) = @model.metadata.fetch("dflash.#{key}")
-    def extra_inputs = [[@gather, 1], [@inject_position, 1], [@anchor, 1]]
+    def extra_inputs = [[@gather, 2], [@inject_position, 1], [@anchor, 1]]
 
     # Each run copies the anchor's embedding (the mask rows after it are
     # uploaded once), the positions, the gathered rows and the anchor.
     def record_prompt_rows(ctx, previous, width, dispatches)
       raise 'the drafter has no previous group' if previous
-      Compute.inputs(ctx, [[@input*4, @emb*4], [@position*4, width*4], [@gather*4, 8], [@inject_position*4, width*4], [@anchor*4, 4]])
+      Compute.inputs(ctx, [[@input*4, @emb*4], [@position*4, width*4], [@gather*4, (1+BLOCK)*4], [@inject_position*4, width*4], [@anchor*4, 4]])
       record_grids(ctx, dispatches)
     end
 

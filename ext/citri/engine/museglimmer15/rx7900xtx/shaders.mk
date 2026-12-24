@@ -15,7 +15,7 @@ build/iq-tables.bin: build/iq-tables
 	$< > $@
 
 # The kernels Muse Glimmer loads (see lib/citri/engine/museglimmer15/rx7900xtx).
-SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_attention_prompt muse_features \
+SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_attention_prompt muse_commit_path muse_features \
     muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_norm_scalar muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
     muse_prompt_attention_full muse_prompt_attention_full_short muse_prompt_attention_short muse_rows1 muse_rows2 muse_rows4 muse_rows8 muse_rows8_head muse_rows_swiglu1 muse_rows_swiglu2 muse_rows_swiglu4 muse_rows_swiglu8 muse_selector muse_verify_f16 muse_verify_int8 \
     muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows8_head muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 \
@@ -37,6 +37,9 @@ build/muse_attention.spv: shaders/muse_attention.comp shaders/token_dispatch.gls
 
 build/muse_attention_prompt.spv: shaders/muse_attention.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
+
+build/muse_commit_path.spv: shaders/muse_commit_path.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
 
 build/muse_features.spv: shaders/muse_features.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@

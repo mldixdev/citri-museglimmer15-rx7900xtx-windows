@@ -1,8 +1,8 @@
 #version 460
 // The Muse drafter's committed feature rows, gathered from the target's five
-// tap groups: row r of tap i is the tap group's row (first+r), and lands at
-// (r*5+i)*width of the drafter's features. p.gather holds the row count
-// and the first row; rows past the count keep their contents.
+// tap groups: row r of tap i lands at (r*5+i)*width of the drafter's
+// features. p.gather holds the row count, then each one's row in the tap
+// groups; rows past the count keep their contents.
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Draft { uint w[]; };
 layout(binding=1,std430) readonly buffer Tap0 { uint a[]; };
@@ -15,7 +15,7 @@ layout(push_constant) uniform Params { uint gather, features, width, tap[5]; } p
 void main() {
     uint row=gl_WorkGroupID.y, tap=gl_WorkGroupID.z, col=gl_GlobalInvocationID.x;
     if (row>=w[p.gather] || col>=p.width) return;
-    uint src=p.tap[tap]+(w[p.gather+1]+row)*p.width+col, value;
+    uint src=p.tap[tap]+w[p.gather+1+row]*p.width+col, value;
     switch(tap) {
         case 0: value=a[src]; break;
         case 1: value=b[src]; break;

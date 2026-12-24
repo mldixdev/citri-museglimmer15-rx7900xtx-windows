@@ -9,9 +9,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # Rows that fail verification leave K/V beyond the committed position,
   # which later rows overwrite: the sliding-window rings hold RING_SLACK
   # positions past the window for that.
+  # Verified rows may form a tree. They take consecutive cache slots, but each
+  # has the rotary position of its depth and sees only its ancestors. When
+  # the committed path skips rows, COMMIT_MODE moves its K/V together.
   class MuseVerifierGraph < MuseGlimmer
     WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4, 16=>20}.freeze
-    attr_reader :tap
+    COMMIT_MODE = 12
+    MAX_ROWS = WIDTH_MODES.keys.max
+    # The input words of each row's rotary position and its ancestors, and of
+    # the path COMMIT_MODE reads (nil in the head's graph).
+    attr_reader :tap, :depth, :ancestors, :path
 
     def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch(width))
 
@@ -75,6 +82,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def relocate_extra_inputs(resolve)
       super
       @tap = resolve.call(@tap) if @tap
+      @depth, @ancestors = [@depth, @ancestors].map(&resolve) if @depth
+    end
+
+    def rope_position
+      @ancestors ||= alloc(1)
+      @depth ||= alloc(1)
+    end
+
+    def tree_inputs = @batch <= MAX_ROWS ? [@depth, @ancestors] : []
+    def extra_inputs = super + [@depth, @ancestors].compact.map { |words| [words, 1] }
+
+    # The path: the count of rows, the first one's position and their indices.
+    PATH_WORDS = 2+MAX_ROWS
+    def extra_transfer_ranges = super + (@path ? [[@path, PATH_WORDS]] : [])
+
+    def attention_caches(k, v, ring, blocks)
+      @path ||= reserve(64) # as the other buffers, a multiple of 64 words
+      (@caches ||= []) << [k, v, @path, ring, blocks*(ring.zero? ? 5 : 32)]
     end
 
     # The prefill schedule's own workspace and parameters (words first...last),
@@ -94,6 +119,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       @batch = widest
       @prompt_base, @prompt_params, @prompt_dispatches = main
+      @commit_kernel = prompt_kernel('muse_commit_path') if @caches
     end
 
     # What only the prefill schedule reads, as words first...last: its span
@@ -140,6 +166,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         Compute.output(ctx, @output*4, width*@output_size*4) if readback
         Compute.check(Compute.finish(ctx))
       end
+      return unless @caches
+      Compute.check(Compute.begin_extra(ctx, COMMIT_MODE-2))
+      Compute.inputs(ctx, [[@path*4, PATH_WORDS*4]])
+      # The layers' caches are disjoint: one barrier after the last covers all.
+      @caches.each_with_index do |params, i|
+        record_grid(ctx, @commit_kernel, params.pack('L*').ljust(64, "\0"), (2*params.last+63)/64, 1, i+1 < @caches.size)
+      end
+      Compute.check(Compute.finish(ctx))
     end
   end
 
@@ -202,6 +236,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def kv_bytes(tokens) = @active.sum { |g, _, _| g.kv_bytes(tokens) }
 
     def transfer_kv(tokens, kv, stored_tokens = nil)
+      settle
       pos = 0
       @active.each { |g, ctx, _| pos = g.transfer_kv(ctx, tokens, kv, stored_tokens, pos) }
     end
@@ -209,6 +244,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The sliding-window rings (and the groups' other state) at the current
     # position, as [states, nil] for the prompt cache.
     def snapshot
+      settle
       Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::SAVE_STATE))
       [@active[0...-1].flat_map { |g, _, arena| Compute.read_state(arena, g.state_ranges) }, nil]
     end
@@ -218,6 +254,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # by the causal bound until new tokens overwrite them.
     def rewind(position, snapshot)
       raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
+      settle
       states, = snapshot
       reader = states&.each
       @active[0...-1].each do |g, _, arena|
@@ -304,26 +341,56 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # Rows describe the distribution after each input (anchor first). Nine to
-    # fifteen inputs run as sixteen rows, which repeat the last position.
-    def verify(ids)
+    # fifteen inputs run as sixteen rows, which repeat the last position. With
+    # parents, the ids after the anchor form a tree: parents[i] is the earlier
+    # row that row i continues.
+    def verify(ids, parents = nil)
       raise ArgumentError, 'verification widths are 1 to 16' unless ids.size.between?(1, 16)
       @pending = [@position, ids.dup]
       width = ids.size > 8 ? 16 : ids.size
-      rows = forward(ids, width == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(width), true, pad: width)
+      rows = forward(ids, width == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(width), true, pad: width, parents: parents)
       @position = @pending.first
       rows
     end
 
-    def commit(count)
+    # path: the accepted rows, from the anchor (row 0) down. The K/V of a path
+    # that skips rows move with the next run (or settle); the feature rows
+    # stay where the run left them.
+    def commit(path)
       position, ids = @pending
-      raise RangeError, 'invalid accepted prefix' unless count.between?(1, ids.size)
-      @position = position + count
-      @history = (@history + ids.first(count)).last(Sampling::HISTORY) if @history
-      @tokens&.concat(ids.first(count))
+      raise RangeError, 'invalid accepted path' unless path.first.zero? && path.last < ids.size
+      if path.last >= path.size
+        words = [path.size, position, *path].pack('L<*')
+        @active[0...-1].each { |g, _, arena| arena[g.path*4, words.bytesize] = words }
+        @unsettled = true
+      end
+      committed = ids.values_at(*path)
+      @position = position + path.size
+      @history = (@history + committed).last(Sampling::HISTORY) if @history
+      @tokens&.concat(committed)
       @pending = nil
     end
 
     private
+
+    # Moves the K/V of the last committed path now, before anything but a run
+    # of the target reads them.
+    def settle
+      Compute.check(Compute.run_chain(@chain, @active.size-1, MuseVerifierGraph::COMMIT_MODE)) if @unsettled
+      @unsettled = false
+    end
+
+    # Each row's rotary position and the rows it sees, as bits: the rows form
+    # a chain unless parents says otherwise. Padding repeats the last row.
+    def lineage(count, pad, parents)
+      depth, seen = [], []
+      count.times do |i|
+        parent = parents ? parents[i] : i-1
+        depth << (i.zero? ? @position : depth[parent]+1)
+        seen << ((i.zero? ? 0 : seen[parent]) | 1 << i)
+      end
+      [depth, seen].map { |rows| rows.fill(rows.last, count...pad).pack('L<*') }
+    end
 
     def plain(ids) = ids.map { |id| id.negative? ? @image_token : id }
 
@@ -344,7 +411,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    def forward(ids, mode, head, pad: ids.size)
+    def forward(ids, mode, head, pad: ids.size, parents: nil)
       graph, _, arena = @active.first
       images = ids if ids.any?(&:negative?)
       ids = plain(ids) if images
@@ -361,16 +428,25 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         padding = (pad-ids.size)*@width*4
         arena[(graph.input+ids.size*@width)*4, padding] = "\0" * padding
       end
+      depths, ancestors = pad <= MuseVerifierGraph::MAX_ROWS ? lineage(ids.size, pad, parents) : positions
       @active.each do |g, _, a|
         next if !head && g == @active.last.first
         a[g.position*4, positions.bytesize] = positions
+        next unless g.depth
+        a[g.depth*4, depths.bytesize] = depths
+        a[g.ancestors*4, ancestors.bytesize] = ancestors if ancestors
       end
       if head && @history
         g, _, a = @active.last
-        history = g.write_penalty_history(a, @history, ids)
+        history = g.write_penalty_history(a, @history, ids, parents)
         @history = history unless @pending
       end
-      Compute.check(Compute.run_chain(@chain, head ? @active.size : @active.size-1, mode))
+      Compute.check(if @unsettled
+                      Compute.run_target(@chain, @active.size, head ? 1 : 0, mode, MuseVerifierGraph::COMMIT_MODE, 0)
+                    else
+                      Compute.run_chain(@chain, head ? @active.size : @active.size-1, mode)
+                    end)
+      @unsettled = false
       @position += ids.size
       return unless head
       g, _, a = @active.last

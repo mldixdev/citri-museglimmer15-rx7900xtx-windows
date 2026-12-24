@@ -139,7 +139,7 @@ def measure(mode, target_path, draft_path)
       t = clock
       v.verify(ids.last(width))
       elapsed = clock - t
-      v.commit(1)
+      v.commit([0])
       elapsed
     end.drop(10)) * 1e3
   end

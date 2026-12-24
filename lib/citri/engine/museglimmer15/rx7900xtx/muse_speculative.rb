@@ -73,12 +73,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @pending = nil
       (0...count).step(MuseDrafter::BLOCK) do |i|
         n = [count-i, MuseDrafter::BLOCK].min
+        rows = (first+i...first+i+n).to_a
         if defer && n == count
-          @pending = [position, first, n]
+          @pending = [position, rows]
         else
-          forecast([position+i, first+i, n], position+i, 0, MuseDrafter::INJECT_MODE)
+          forecast([position+i, rows], position+i, 0, MuseDrafter::INJECT_MODE)
         end
       end
+    end
+
+    # The rows of the target's last run that verification accepted hold the
+    # features of positions position... ; they run with the next forecast.
+    def inject_path(position, path)
+      @pending = [position, path]
     end
 
     # The forecast for the block at pos..pos+15 that starts with the anchor,
@@ -111,12 +118,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     private
 
     def forecast(rows, pos, anchor, mode = 1)
-      position, first, count = rows || [pos+MuseDrafter::BLOCK-1, 0, 0]
+      position, sources = rows || [pos+MuseDrafter::BLOCK-1, []]
       # Without rows, row 0 writes into a block slot the forecast overwrites.
       # Rows past the count repeat the last position, which writes no K/V.
-      injected = (position...position+[count, 1].max).to_a
+      injected = (position...position+[sources.size, 1].max).to_a
       injected += [injected.last]*(MuseDrafter::BLOCK-injected.size)
-      @arena[@graph.gather*4, 8] = [count, first].pack('L<2')
+      @arena[@graph.gather*4, 4*(1+sources.size)] = [sources.size, *sources].pack('L<*')
       @arena[@graph.inject_position*4, 4*MuseDrafter::BLOCK] = injected.pack('L<*')
       @arena[@graph.position*4, 4*MuseDrafter::BLOCK] = (pos...pos+MuseDrafter::BLOCK).to_a.pack('L<*')
       if mode == 1
@@ -160,9 +167,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         rows = v.verify([anchor]+proposals.map(&:first))
         elapsed[:verify_run] += clock.call-t
         good, next_id, sampling = DFlash2.accept(proposals, rows, sampling, rng)
-        v.commit(1+good)
+        path = (0..good).to_a
+        v.commit(path)
         t = clock.call
-        d.inject(pos, 0, 1+good, defer: true)
+        d.inject_path(pos, path)
         elapsed[:features] += clock.call-t
         rounds += 1
         if rounds == 20 && ENV['CITRI_PROFILE_DRAFT']

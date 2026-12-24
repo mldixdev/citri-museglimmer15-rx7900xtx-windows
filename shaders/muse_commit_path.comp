@@ -1,0 +1,45 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+// One layer's K/V of an accepted branch of a draft tree, moved from the rows'
+// slots to the positions they commit to. p.path holds the count of committed
+// rows, the first row's position, then each row's index in the verified
+// batch, in ascending order. A lane owns one channel (ring) or one word (full
+// cache) of every position and reads all rows before it writes, so the
+// overlapping ranges need no staging. Layouts as cache_bf16 and cache_q4 of
+// decode.comp write them.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=0,std430) buffer HalfArena { float16_t halves[]; };
+// ring: slots of a sliding-window cache, or 0; values: channels per position
+// (ring) or words per position (full cache) of each of K and V.
+layout(push_constant) uniform Params { uint k,v,path,ring,values; } p;
+
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=2*p.values) return;
+    bool value=i>=p.values;
+    uint channel=value ? i-p.values : i, cache=value ? p.v : p.k;
+    uint count=w[p.path], base=w[p.path+1];
+    uint words[16];
+    float16_t x[16];
+    [[unroll]] for(uint r=1;r<16;r++) {
+        if(r>=count) break;
+        uint slot=base+w[p.path+2+r];
+        if(p.ring==0) words[r]=w[cache+slot*p.values+channel];
+        else {
+            slot%=p.ring;
+            x[r]=halves[2*cache+(value ? ((slot/16)*p.values+channel)*16+slot%16 : slot*p.values+channel)];
+        }
+    }
+    [[unroll]] for(uint r=1;r<16;r++) {
+        if(r>=count) break;
+        uint slot=base+r;
+        if(p.ring==0) w[cache+slot*p.values+channel]=words[r];
+        else {
+            slot%=p.ring;
+            halves[2*cache+(value ? ((slot/16)*p.values+channel)*16+slot%16 : slot*p.values+channel)]=x[r];
+        }
+    }
+}

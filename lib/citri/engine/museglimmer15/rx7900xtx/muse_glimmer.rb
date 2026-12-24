@@ -54,10 +54,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       mark_independent_projections
     end
 
-    # The recent tokens the penalties apply to.
-    def write_penalty_history(arena, history, ids)
-      rows = ids.map do |id|
-        history = (history + [id]).last(Sampling::HISTORY)
+    # The recent tokens the penalties apply to, for each row: those of the
+    # row before it, or of its parent in a tree, and its own token.
+    def write_penalty_history(arena, history, ids, parents = nil)
+      histories = []
+      rows = ids.each_with_index.map do |id, i|
+        before = parents && i.positive? ? histories[parents[i]] : history
+        history = (before + [id]).last(Sampling::HISTORY)
+        histories << history
         unique = history.uniq
         unique.fill(0xffffffff, unique.size...Sampling::HISTORY)
       end
@@ -185,6 +189,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def prompt_attention_waves = 8
     def prompt_attention_kernel = 'muse_prompt_attention'
     def noncausal? = false
+    # The words that give each row's depth and ancestors when the rows of
+    # this schedule may form a tree (see MuseVerifierGraph).
+    def tree_inputs = []
 
     PROMPT_SHADERS = %w[decode_muse_prompt muse_attention_prompt prepare_prompt].freeze
     def prompt_shader(kernel) = PROMPT_SHADERS.fetch(kernel)
@@ -566,7 +573,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         end
         (0...@batch).step(slots) do |first|
           count = [slots, @batch-first].min
-          params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch, noncausal? ? 1 : 0]
+          params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch, noncausal? ? 1 : 0, *tree_inputs]
           # Up to eight tokens, a short kernel's wave covers two query heads.
           head_groups = heads_total/prompt_attention_waves/(@batch <= 8 ? 2 : 1)
           @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, head_groups], (count+15)/16]
@@ -779,8 +786,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       cache
     end
 
-    # The residual stream entering a layer, for subclasses that read it.
+    # The residual stream entering a layer and its K/V, for subclasses that
+    # use them.
     def layer_input(h, layer); end
+    def attention_caches(k, v, ring, blocks); end
 
     def head_input(x) = input_norm(x, nil, 'output_norm').last
     def rms_eps = meta('attention.layer_norm_rms_epsilon')
@@ -803,11 +812,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @dispatches.last[3] = true
       qrot, krot = [[q, heads, 'q'], [k, kvheads, 'k']].map do |vec, n, name|
         y = alloc(dim * n)
-        record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, dim, dim, rot, @position, @eps, bits(freq))
+        record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, dim, dim, rot, rope_position, @eps, bits(freq))
         y
       end
       @dispatches[-2][3] = true
       kc = write_attention_cache(krot, blocks, ring)
+      attention_caches(kc, vc, ring, blocks)
       # Longer caches give each workgroup more 32-position chunks, which keeps
       # the merge short while about 96 tiles per group of eight query heads
       # stay busy.
