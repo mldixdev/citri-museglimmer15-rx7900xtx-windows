@@ -1,5 +1,6 @@
 require_relative 'base'
 require_relative 'compute'
+require_relative 'muse_drafter'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   module DFlash2
@@ -59,6 +60,125 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       def bucket(p) = [(p*8).to_i,7].min
       def cost(n) = @cost[n] || @unit*RELATIVE_COST.fetch(n)
     end
+
+    # A round's draft: the anchor and the tokens most likely to be committed,
+    # as a tree. Where the drafter is sure it is one long chain; where it
+    # hesitates, several candidates share a position. It has sixteen rows, or
+    # eight where the others would not pay. After the draft tree of Enigma
+    # LABZ.
+    class Tree
+      # The selector's scores overstate its confidence. On recorded lattices
+      # (code and prose, target temperature 1.0), 1.5 to 1.7 gave the most
+      # tokens per round.
+      TEMPERATURE = 1.5
+      # Scoring the rest of the block costs 1.3 ms. It pays from this chance
+      # of reaching the first row that needs it.
+      REST_CHANCE = 0.05
+      # The rows of a narrow round. More cost the target WIDE_MS more, and
+      # WIDE_MS_PER_POSITION for each position before the round (its
+      # full-context attention; verification at 2,048 to 196,608 positions with
+      # AMD's Windows driver). They pay if they are likely to commit
+      # TOKENS_PER_MS for that time: decoding's rate, 0.085, over the share
+      # of the scores' chances that comes true, about 0.7.
+      NARROW = 8
+      WIDE_MS = 1.0
+      WIDE_MS_PER_POSITION = 2.95e-5
+      TOKENS_PER_MS = 0.12
+      CANDIDATES = MuseDrafter::CANDIDATES
+      ROW_BYTES = 4*MuseDrafter::LATTICE_WORDS
+
+      # Rows in the order they are verified: ids[0] is the anchor, and row i
+      # continues row parents[i] < i.
+      attr_reader :ids, :parents
+
+      # Each step adds the child with the best chance of being reached: the
+      # product of the scores' probabilities along its path.
+      def initialize(drafter, pos, anchor, size)
+        @raw = drafter.lattice(pos, anchor)
+        depth = @raw.bytesize/ROW_BYTES
+        @columns = []
+        ids, parents, levels, first = [anchor], [nil], [0], {}
+        frontier = [children(0, 0, 0, 1.0)]
+        waiting, chance_of_rest, gain = [], 0.0, 0.0
+        while (best = frontier.max_by(&:first))
+          chance, parent, weights, order, rank, scale = best
+          column = order[rank]
+          row = ids.size
+          level = levels[parent]
+          ids << column_ids(level)[column].to_i
+          parents << parent
+          levels << level+1
+          first[parent] ||= row
+          gain += chance if row >= NARROW
+          break if ids.size == size
+          if (following = order[rank+1])
+            best[0], best[4] = scale*weights[following], rank+1
+          else
+            frontier.delete(best)
+          end
+          if level+1 < depth
+            frontier << children(row, level+1, column, chance)
+          elsif depth < MuseDrafter::BLOCK-1
+            waiting << [row, level+1, column, chance]
+            next if (chance_of_rest += chance) < REST_CHANCE
+            @raw += drafter.rest_lattice
+            depth = MuseDrafter::BLOCK-1
+            frontier.concat(waiting.map { |node| children(*node) })
+          end
+        end
+        if ids.size > NARROW && gain < TOKENS_PER_MS*(WIDE_MS + WIDE_MS_PER_POSITION*pos)
+          ids, parents = ids.first(NARROW), parents.first(NARROW)
+          first.delete_if { |_, row| row >= NARROW }
+        end
+        likeliest_first(ids, parents, first)
+      end
+
+      # The rows the target commits, from the anchor down, and the token after
+      # them. Every token is a plain sample of the target's distribution; a
+      # row only saves the pass that would have computed what follows it. So
+      # the output does not depend on the draft at any temperature.
+      def follow(rows, sampling, rng)
+        path = [0]
+        loop do
+          id = sampling.sample(rows[path.last], rng)
+          row = (path.last+1...@ids.size).find { |i| @parents[i] == path.last && @ids[i] == id }
+          return [path, id, sampling] unless row
+          sampling = sampling.after_token(id)
+          path << row
+        end
+      end
+
+      private
+
+      # A frontier entry: the children of a row that chose this column of the
+      # level before and is reached with the given chance, best first, and the
+      # chance of the next one to add.
+      def children(row, level, column, reach)
+        scores = @raw.unpack('e16', offset: level*ROW_BYTES + 4*CANDIDATES*(1+column))
+        peak = scores.max
+        weights = scores.map { |v| Math.exp((v-peak)/TEMPERATURE) }
+        scale = reach/weights.sum
+        order = (0...CANDIDATES).sort_by { |i| -weights[i] }
+        [scale*weights[order.first], row, weights, order, 0, scale]
+      end
+
+      def column_ids(level) = @columns[level] ||= @raw.unpack('e16', offset: level*ROW_BYTES)
+
+      # The likeliest path takes the first rows, so that its K/V are in place
+      # when the target commits it.
+      def likeliest_first(ids, parents, first)
+        order = [0]
+        order << first[order.last] while first[order.last]
+        order.concat((0...ids.size).to_a - order)
+        place = order.each_with_index.to_h
+        @ids = ids.values_at(*order)
+        @parents = parents.values_at(*order).map { |row| row && place[row] }
+      end
+    end
+
+    # Whether rounds draft a Tree (CITRI_DRAFT_TREE=0 selects the chains of
+    # propose, for comparison).
+    def self.trees? = ENV['CITRI_DRAFT_TREE'] != '0'
 
     # A proposal counts only if verification accepts every one before it too:
     # the product of their confidences estimates that chance. Another row up

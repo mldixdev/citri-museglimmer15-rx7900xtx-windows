@@ -140,10 +140,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
   # The DFlash2 rounds after the first sampled token (the anchor): the
   # drafter forecasts a block after each anchor, and the target verifies
-  # the anchor and up to width-1 proposals in one pass (seven, or in a long
-  # round up to fifteen: see DFlash2::LONG_SURVIVAL). Yields each emitted
-  # token, at most limit, and stops at an end-of-generation token. The
-  # anchor's deferred injection must be pending in the drafter.
+  # the anchor and up to width-1 proposals, a DFlash2::Tree, in one pass.
+  # Yields each emitted token, at most limit, and stops at an
+  # end-of-generation token. The anchor's deferred injection must be pending
+  # in the drafter.
   module MuseDFlash
     def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, min_survival)
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
@@ -161,13 +161,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         pos = v.position
         t = clock.call
         fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
-        proposals = fits ? DFlash2.propose(d, pos, anchor, fits, sampling, draft_rng, min_survival) : []
+        tree = nil
+        if fits && DFlash2.trees?
+          tree = DFlash2::Tree.new(d, pos, anchor, fits)
+          ids = tree.ids
+        else
+          proposals = fits ? DFlash2.propose(d, pos, anchor, fits, sampling, draft_rng, min_survival) : []
+          ids = [anchor, *proposals.map(&:first)]
+        end
         elapsed[:draft] += clock.call-t
         t = clock.call
-        rows = v.verify([anchor]+proposals.map(&:first))
+        rows = v.verify(ids, tree&.parents)
         elapsed[:verify_run] += clock.call-t
-        good, next_id, sampling = DFlash2.accept(proposals, rows, sampling, rng)
-        path = (0..good).to_a
+        if tree
+          path, next_id, sampling = tree.follow(rows, sampling, rng)
+        else
+          good, next_id, sampling = DFlash2.accept(proposals, rows, sampling, rng)
+          path = (0..good).to_a
+        end
         v.commit(path)
         t = clock.call
         d.inject_path(pos, path)
@@ -175,13 +186,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         rounds += 1
         if rounds == 20 && ENV['CITRI_PROFILE_DRAFT']
           d.times.sort_by { |_, ms| -ms }.each { |name, ms| warn 'draft GPU %-50s %8.3f ms' % [name, ms] }
-          if proposals.size == width-1
+          if ids.size == width
             v.verification_times(width).sort_by { |_, ms| -ms }.each { |name, ms| warn "verify #{width} GPU %-50s %8.3f ms" % [name, ms] }
           end
         end
-        accepted += good
-        proposed += proposals.size
-        proposals.first(good).each { |id, _| live = emit.call(id); break unless live }
+        accepted += path.size-1
+        proposed += ids.size-1
+        path.drop(1).each { |row| live = emit.call(ids[row]); break unless live }
         anchor = next_id
         live = emit.call(anchor) if live
       end
