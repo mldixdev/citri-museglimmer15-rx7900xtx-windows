@@ -45,7 +45,13 @@ module Citri
         report_progress
       end
 
+      # The client is gone. A request that waits for its turn or prefills
+      # writes nothing, so it finds out here.
+      def cancel = @cancelled = true
+      def check_client = (raise Cancelled if @cancelled)
+
       def advance_prompt(n)
+        check_client
         @processed += n
         report_progress
       end
@@ -283,6 +289,7 @@ module Citri
       id = base[:id]
       generate = proc do |&emit|
         SLOT.synchronize do
+          timings.check_client
           finish, usage, error = 'error', nil, nil
           begin
             notify(:start, id: id, prompt_tokens: prompt_tokens, limit: limit)
@@ -319,7 +326,7 @@ module Citri
         end
       end
       if stream
-        stream_response(base, chat, stream_options['include_usage'], live_timings && timings, generate, progress && timings)
+        stream_response(base, chat, stream_options['include_usage'], timings, live_timings, progress, generate)
       else
         complete_response(base, chat, generate)
       end
@@ -334,7 +341,7 @@ module Citri
     end
 
     # A callable body: the server passes it the connection once the headers are sent.
-    def stream_response(base, chat, include_usage, live_timings, generate, progress)
+    def stream_response(base, chat, include_usage, timings, live_timings, progress, generate)
       body = proc do |stream|
         lock = Mutex.new
         write = lambda do |data|
@@ -348,6 +355,7 @@ module Citri
         keepalive = Thread.new do
           write.call(": keepalive\n\n") while stop.pop(timeout: KEEPALIVE_SECONDS).nil?
         rescue Cancelled
+          timings.cancel
         end
         send_event = ->(obj) { write.call("data: #{JSON.generate(obj)}\n\n") }
         chunk = lambda do |field, value, finish, stats = nil|
@@ -359,13 +367,13 @@ module Citri
         chunk.call(:role, 'assistant', nil) if chat
         # With return_progress, report prefill progress as llama-server does.
         if progress
-          progress.on_progress = lambda do |fields|
+          timings.on_progress = lambda do |fields|
             choice = chat ? {delta: {}} : {text: ''}
             send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], prompt_progress: fields))
           end
         end
         begin
-          reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
+          reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && timings.to_h) }
         rescue Cancelled
           raise
         rescue StandardError => e

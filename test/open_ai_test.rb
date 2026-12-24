@@ -181,6 +181,56 @@ class OpenAITest < Minitest::Test
     refute Citri::OpenAI::SLOT.locked?
   end
 
+  # Comments keep a silent stream alive, here every 10 ms, and find out that
+  # the client is gone.
+  def with_quick_comments
+    seconds = Citri::OpenAI.send(:remove_const, :KEEPALIVE_SECONDS)
+    Citri::OpenAI.const_set(:KEEPALIVE_SECONDS, 0.01)
+    yield
+  ensure
+    Citri::OpenAI.send(:remove_const, :KEEPALIVE_SECONDS)
+    Citri::OpenAI.const_set(:KEEPALIVE_SECONDS, seconds)
+  end
+
+  def stream(engine, &write)
+    env = Rack::MockRequest.env_for('/v1/completions', method: 'POST', input: JSON.generate(prompt: 'x', stream: true),
+                                    'CONTENT_TYPE' => 'application/json')
+    socket = Object.new
+    socket.define_singleton_method(:write, &write)
+    socket.define_singleton_method(:close) { }
+    engine.call(env)[2].call(socket)
+  end
+
+  def test_disconnect_while_prefilling_stops_at_the_next_batch
+    batches, cancelled = 0, false
+    engine = Engine.new
+    engine.define_singleton_method(:complete) do |_prepared, _request, _limit, timings|
+      timings.start_prompt(200, 0)
+      200.times { sleep 0.005; batches += 1; timings.advance_prompt(1) }
+      raise 'prefilled to the end for no one'
+    rescue Citri::Cancelled
+      cancelled = true
+      raise
+    end
+    quiet { with_quick_comments { stream(engine) { |_| raise Errno::ECONNRESET } } }
+    assert cancelled
+    assert_operator batches, :<, 100
+    refute Citri::OpenAI::SLOT.locked?
+  end
+
+  def test_a_request_whose_client_left_while_it_waited_does_not_run
+    engine = Engine.new(pieces: %w[a])
+    left = Queue.new
+    Citri::OpenAI::SLOT.lock
+    waiting = Thread.new { quiet { with_quick_comments { stream(engine) { |_| left << true; raise Errno::EPIPE } } } }
+    left.pop
+    sleep 0.05
+    Citri::OpenAI::SLOT.unlock
+    waiting.join
+    assert_empty engine.requests
+    refute Citri::OpenAI::SLOT.locked?
+  end
+
   def test_server_routes_api_and_ui_files
     Dir.mktmpdir do |ui|
       File.write(File.join(ui, 'index.html'), '<html>')
