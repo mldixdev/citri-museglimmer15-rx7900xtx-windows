@@ -1,8 +1,14 @@
 #pragma once
 #include "ggml.h"
 
+#ifdef _WIN32
+typedef void *citri_file_t;  // Win32 HANDLE
+#else
+typedef int citri_file_t;    // POSIX file descriptor
+#endif
+
 void citri_bf16_planes(const ggml_bf16_t *src, ggml_fp16_t *dest, size_t count);
-void *citri_map_weights(int fd, size_t bytes);
+void *citri_map_weights(citri_file_t file, size_t bytes);
 void citri_unmap_weights(void *base, size_t bytes);
 int citri_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
                    const uint32_t *ids, int count, int copies, float *out, int prefetch);

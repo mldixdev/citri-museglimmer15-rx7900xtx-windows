@@ -73,8 +73,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       raise "Vulkan returned #{status}" unless status.zero?
     end
 
+    # RADV accepts an arena up to the 32-bit storage buffer range. The AMD
+    # driver for Windows reports a maxBufferSize of 2 GiB: it allocates larger
+    # buffers, but kernels then return wrong results or hang the GPU (seen in
+    # the Windows port of the Qwen4 engine). Layer groups take fewer layers
+    # until each arena fits this limit.
+    MAX_ARENA_BYTES = Integer(ENV.fetch('CITRI_MAX_ARENA_BYTES', Gem.win_platform? ? 0x8000_0000 : 0xffff_ffff))
+
     def self.open(bytes, shader, parent: nil, gpu_index: nil, profile_decode: false, host_table_bytes: 0, shared_buffers: 0, workspace_bytes: 0, lifetime: nil)
-      raise RangeError unless bytes.between?(1, 2**32 - 1)
+      raise RangeError, "arena size #{bytes} is outside 1..#{MAX_ARENA_BYTES} bytes" unless bytes.between?(1, MAX_ARENA_BYTES)
       handle = create(bytes, File.binread(shader), parent, profile_decode ? 1 : 0, host_table_bytes, shared_buffers, workspace_bytes, gpu_index)
       lifetime&.defer { free(handle) }
       begin

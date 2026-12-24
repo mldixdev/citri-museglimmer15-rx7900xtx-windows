@@ -2,8 +2,16 @@
 #include <stdio.h>
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 int main(void) {
+#ifdef _WIN32
+    // Text mode would write each 0x0A byte of the tables as CR LF.
+    if (_setmode(_fileno(stdout), _O_BINARY) == -1) return 1;
+#endif
     return fwrite(iq2xxs_grid, sizeof(iq2xxs_grid), 1, stdout) != 1 ||
            fwrite(iq3s_grid, sizeof(iq3s_grid), 1, stdout) != 1 ||
            fwrite(iq3xxs_grid, sizeof(iq3xxs_grid), 1, stdout) != 1 ||

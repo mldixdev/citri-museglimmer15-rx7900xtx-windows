@@ -27,10 +27,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The layer groups, which do not depend on the sampling settings.
     def self.body(model, capacity, taps:, batch:, split_temporaries: false)
       count = model.metadata.fetch('muse-glimmer.block_count')
-      (0...count).step(LAYERS_PER_GROUP).map do |first|
-        new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity, batch: batch, taps: taps,
-            split_temporaries: split_temporaries)
+      groups = []
+      first = 0
+      while first < count
+        last = [first+LAYERS_PER_GROUP, count].min
+        group = new(model, first...last, capacity, batch: batch, taps: taps, split_temporaries: split_temporaries)
+        # Long contexts leave room for fewer layers in an arena.
+        while group.arena_bytes > Compute::MAX_ARENA_BYTES && last-first > 1
+          last -= 1
+          group = new(model, first...last, capacity, batch: batch, taps: taps, split_temporaries: split_temporaries)
+        end
+        groups << group
+        first = last
       end
+      groups
     end
 
     # The output head for the sampling settings: candidates top-k pairs and

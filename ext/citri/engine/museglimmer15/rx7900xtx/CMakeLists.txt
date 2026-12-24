@@ -13,7 +13,8 @@ set(GGML_BACKEND_DL OFF)
 # Image input: build llama.cpp's mtmd library on its own, without video,
 # with ggml's Vulkan backend for encoding on the GPU.
 set(LLAMA_BUILD_MTMD ON)
-set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+option(CITRI_VISION_GPU "Encode images on the GPU, with ggml's Vulkan backend" ON)
+set(GGML_VULKAN ${CITRI_VISION_GPU} CACHE BOOL "" FORCE)
 set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 add_subdirectory("${llama_src}" llama EXCLUDE_FROM_ALL)
 find_package(Vulkan REQUIRED)
@@ -29,4 +30,10 @@ set_target_properties(citri_museglimmer15_rx7900xtx PROPERTIES PREFIX "" SUFFIX 
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(citri_museglimmer15_rx7900xtx PRIVATE "LINKER:--exclude-libs,ALL")
+elseif(WIN32)
+    # A DLL resolves rb_* symbols at link time, so link Ruby's import library.
+    if(NOT RUBY_LIBRARY)
+        message(FATAL_ERROR "Set RUBY_LIBRARY to the Ruby import library (rake passes it)")
+    endif()
+    target_link_libraries(citri_museglimmer15_rx7900xtx PRIVATE "${RUBY_LIBRARY}")
 endif()

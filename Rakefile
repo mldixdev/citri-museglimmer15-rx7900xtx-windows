@@ -5,6 +5,13 @@ JOBS = ENV.fetch('JOBS', [Etc.nprocessors, 8].min).to_s
 NATIVE_BUILD = 'build/citri-native'
 LLAMA_SRC = 'deps/llama.cpp'
 LLAMA_BUILD = File.expand_path(ENV.fetch('LLAMA_BUILD', 'build/llama-vulkan'))
+WINDOWS = Gem.win_platform?
+
+# RubyInstaller: put its MSYS2 tools first on PATH, as `ridk enable` does.
+# Their CMake builds with GCC and Ninja. Another CMake on PATH, such as the
+# one from cmake.org, picks Visual Studio and MSVC instead of the MinGW GCC
+# that built this Ruby.
+RubyInstaller::Runtime.enable_msys_apps if WINDOWS && defined?(RubyInstaller::Runtime)
 
 task :submodule do
   abort 'Initialize llama.cpp with git submodule update --init' unless File.file?("#{LLAMA_SRC}/CMakeLists.txt")
@@ -17,6 +24,10 @@ task native: :submodule do
   %w[RUBY_HEADER_DIR RUBY_ARCH_HEADER_DIR].each do |key|
     options << "-D#{key}=#{ENV.fetch(key)}" if ENV.key?(key)
   end
+  # A Windows DLL must link Ruby's import library.
+  options << "-DRUBY_LIBRARY=#{File.join(RbConfig::CONFIG.fetch('libdir'), RbConfig::CONFIG.fetch('LIBRUBY'))}" if WINDOWS
+  # CITRI_VISION_GPU=0 builds without ggml's Vulkan backend: images are then encoded on the CPU.
+  options << '-DCITRI_VISION_GPU=OFF' if ENV['CITRI_VISION_GPU'] == '0'
   sh 'cmake', '-S', 'ext/citri/engine/museglimmer15/rx7900xtx', '-B', NATIVE_BUILD, '-DCMAKE_BUILD_TYPE=Release', '-DGGML_NATIVE=ON',
      "-DRUBY_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyhdrdir')}",
      "-DRUBY_ARCH_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyarchhdrdir')}",
