@@ -494,10 +494,12 @@ void quantize_values(float inverse,float scale,uint pack) {
         uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
 #ifdef PROMPT
         if(pack!=0) {
-            uint group=p.g+row*72*pack;
-            if(i==0) put(p.g+(p.i/256)*72*pack+token,scale);
-            if(lane%32==0) w[group+64*pack+8*token+(i/32)%8]=uint(sum);
-            if(lane%4==0) w[group+((i%256)/16)*4*pack+4*token+(lane/4)%4]=packed;
+            // Prompt batches: each sixteen tokens from where the first one's
+            // blocks (ten words for 32 values) would start.
+            uint first=p.g+token/16*(p.i/32*160), at=token%16, group=first+row*72*pack;
+            if(i==0) put(first+(p.i/256)*72*pack+at,scale);
+            if(lane%32==0) w[group+64*pack+8*at+(i/32)%8]=uint(sum);
+            if(lane%4==0) w[group+((i%256)/16)*4*pack+4*at+(lane/4)%4]=packed;
             continue;
         }
 #endif

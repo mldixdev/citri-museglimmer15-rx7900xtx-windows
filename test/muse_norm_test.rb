@@ -20,10 +20,11 @@ class MuseNormTest < Minitest::Test
     vector = ->(n, scale) { Array.new(n) { random.rand(-scale..scale) }.pack('e*') }
     inputs = { branch: vector.(width * rows, 3.0), post: vector.(width, 1.0), residual: vector.(width * rows, 20.0), weight: vector.(width, 2.0) }
     at, words = {}, 64
-    codes = packed ? width / 256 * 72 * rows + rows : width / 32 * 10 * rows
+    packed = packed ? rows : 0 unless packed.is_a?(Integer)
+    codes = packed == rows ? width / 256 * 72 * rows + rows : width / 32 * 10 * rows
     inputs.transform_values { |bytes| bytes.bytesize / 4 }.merge(sum: width * rows, qx: codes).each { |name, n| at[name] = words; words += (n + 63) / 64 * 64 }
     params = [branch ? at[:branch] : 0, branch ? at[:post] : 0, at[:residual], sum ? at[:sum] : 0, norm ? at[:weight] : 0, quantize ? at[:qx] : 0,
-              FLOAT.(1e-8), norm ? FLOAT.(1e-5) : 0, width, width, width, width, width / 32 * 10, packed ? rows : 0]
+              FLOAT.(1e-8), norm ? FLOAT.(1e-5) : 0, width, width, width, width, width / 32 * 10, packed]
     file = File.expand_path("../build/#{kernel}.spv", __dir__)
     VK.open(words * 4, file) do |context, arena|
       inputs.each { |name, bytes| arena[at[name] * 4, bytes.bytesize] = bytes }
@@ -48,6 +49,23 @@ class MuseNormTest < Minitest::Test
   def test_a_branch_joins_the_residual_and_becomes_the_next_input
     assert_same 16, 6656, branch: true, norm: true, sum: true, quantize: true, packed: true
     assert_same 1, 6656, branch: true, norm: true, sum: true, quantize: true, packed: false
+  end
+
+  # Prompt batches: each sixteen tokens together, from where the first one's
+  # blocks would start.
+  def test_many_tokens_lie_sixteen_together
+    rows, width, stride = 48, 768, 240
+    (_, blocks), (_, together) = [0, 16].map { |packed| run_unit('muse_norm_scalar_amd', rows, width, branch: true, norm: true, sum: true, quantize: true, packed: packed) }
+    rows.times do |row|
+      at, i = row / 16 * 16 * stride, row % 16
+      (width / 32).times do |block|
+        scale, codes, sum = blocks.byteslice((row * stride + 10 * block) * 4, 40).unpack('La32l')
+        group = at + block / 8 * 72 * 16
+        2.times { |half| assert_equal codes[half * 16, 16], together.byteslice((group + (block % 8 * 2 + half) * 64 + 4 * i) * 4, 16) }
+        assert_equal sum, together.byteslice((group + 1024 + 8 * i + block % 8) * 4, 4).unpack1('l')
+        assert_equal scale, together.byteslice((at + width / 256 * 72 * 16 + i) * 4, 4).unpack1('L')
+      end
+    end
   end
 
   def test_a_branch_joins_the_residual_alone

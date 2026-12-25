@@ -54,6 +54,40 @@ class MuseStepsTest < Minitest::Test
     assert_equal [['muse_rows_swiglu8', 19968/32]], schedule(8, 19968, steps: true, pair: true)
   end
 
+  # One projection of a prompt batch of 512 tokens.
+  def schedule_prompt(rows, steps:, packed: true, pair: false)
+    graph = Glimmer.allocate
+    args = [0, QX, 8192, 6656, 640, pair ? 64 : 0, 0, 0, 0, rows, 0, 0, 0, 0, 0, 0]
+    stats = [26, args[2], 0, 0, 0, 0, 77]
+    { batch: 512, packed: packed ? { QX => 16 } : {}, fused_stats: {}, swiglu_stats: { rows => 900 }, strides: { 900 => rows/16 },
+      variants: { [STRIPS, pair ? STRIPS : 0] => 1000 }, prompt_dispatches: [] }.each { |name, value| graph.instance_variable_set("@#{name}", value) }
+    graph.define_singleton_method(:prompt_kernel) { |name, _| name }
+    graph.define_singleton_method(:prompt_operations) { [[1000, 1, args], [0, 1, stats]] }
+    chosen = %i[steps? driver].to_h { |name| [name, Glimmer.method(name)] }
+    Glimmer.define_singleton_method(:steps?) { steps }
+    Glimmer.define_singleton_method(:driver) { [Glimmer::AMD_ID, 0] }
+    graph.send(:schedule_projection, 1000, 1, args)
+    graph.instance_variable_get(:@prompt_dispatches).map { |name, params, groups, count| [name, groups, count, params.unpack('L16')[2], params.unpack('L16')[4]] }
+  ensure
+    chosen&.each { |name, method| Glimmer.define_singleton_method(name, method) }
+  end
+
+  # 416 workgroups leave 32 for a fifth turn of the 96 compute units: their
+  # rows go in 64 of half the size.
+  def test_prompt_projections_run_in_steps_on_amds_windows_driver
+    assert_equal [['muse_matrix_steps_amd', 96, 4, 8192, 640], ['muse_matrix_steps_tail_amd', 8, 8, 8192 + 6144, 640 + 384*208*66]], schedule_prompt(6656, steps: true)
+    assert_equal [['muse_matrix_steps_amd', 64, 4, 8192, 640]], schedule_prompt(4096, steps: true)
+    assert_equal [['muse_matrix_steps_amd', 4, 4, 8192, 640]], schedule_prompt(256, steps: true)
+    assert_equal [['muse_matrix_steps_swiglu_amd', 624, 4, 8192, 640]], schedule_prompt(19968, steps: true, pair: true)
+  end
+
+  def test_prompt_projections_without_steps_or_with_activations_token_by_token
+    [[false, true], [true, false]].each do |steps, packed|
+      assert_equal [['muse_matrix_int8_64_amd', 104, 4, 8192, 640]], schedule_prompt(6656, steps: steps, packed: packed)
+      assert_equal [['muse_matrix_swiglu_64_amd', 624, 4, 8192, 640]], schedule_prompt(19968, steps: steps, packed: packed, pair: true)
+    end
+  end
+
   # A norm unit's four generic ops as one dispatch, for a window of ROWS tokens
   # or, with one, for a decode step: its kernel.
   def norm_kernel(rows, steps:)

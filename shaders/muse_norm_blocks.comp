@@ -74,10 +74,11 @@ void main() {
         codes[k/4][k%4]=(uint(c.x)&255u)|((uint(c.y)&255u)<<8)|((uint(c.z)&255u)<<16)|(uint(c.w)<<24);
     }
     if(p.packed!=0) {
-        uint group=p.qx+(lane/8)*72*p.packed;
-        [[unroll]] for(uint k=0;k<2;k++) quads[group/4+((lane%8)*2+k)*p.packed+token]=codes[k];
-        w[group+64*p.packed+8*token+lane%8]=uint(total);
-        if(lane==0) w[p.qx+(p.width/256)*72*p.packed+token]=floatBitsToUint(scale)|poison;
+        // Prompt batches: each sixteen tokens from where the first one's blocks would start.
+        uint first=p.qx+token/16*16*p.qx_stride, group=first+(lane/8)*72*p.packed, at=token%16;
+        [[unroll]] for(uint k=0;k<2;k++) quads[group/4+((lane%8)*2+k)*p.packed+at]=codes[k];
+        w[group+64*p.packed+8*at+lane%8]=uint(total);
+        if(lane==0) w[first+(p.width/256)*72*p.packed+at]=floatBitsToUint(scale)|poison;
     } else {
         uint q=p.qx+token*p.qx_stride+lane*10;
         w[q]=floatBitsToUint(scale)|poison;

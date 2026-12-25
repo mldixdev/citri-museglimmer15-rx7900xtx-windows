@@ -148,13 +148,17 @@ class MuseAttentionTest < Minitest::Test
     label = "prompt, #{rows} rows at #{position}, passes of #{passes}"
     refute out.any?(&:nan?), "#{label}: NaN"
     assert_operator out.zip(expected).map { |a, b| (a - b).abs }.max, :<, TOLERANCE, label
-    (rows * WIDTH / 32).times do |block|
-      scale, codes, sum = blocks.byteslice(block * 40, 40).unpack('ea32l').then { |f, bytes, n| [f, bytes.unpack('c*'), n] }
-      row = out[block * 32 / WIDTH * WIDTH, WIDTH] if (block * 32 % WIDTH).zero?
-      @peak = row.map(&:abs).max if row
-      assert_in_delta @peak / 127, scale, scale * 1e-3, label
-      assert_equal codes.sum, sum, label
-      codes.zip(out[block * 32, 32]) { |code, value| assert_in_delta value / scale, code, 0.51, label }
+    # Each sixteen rows' codes, sums and scales, from where the first one's blocks would start.
+    rows.times do |row|
+      values, from, place = out[row * WIDTH, WIDTH], row / 16 * 16 * stride, row % 16
+      scale = blocks.byteslice((from + WIDTH / 256 * 72 * 16 + place) * 4, 4).unpack1('e')
+      assert_in_delta values.map(&:abs).max / 127, scale, scale * 1e-3, label
+      values.each_slice(16).with_index do |sixteen, i|
+        codes = blocks.byteslice((from + i / 16 * 72 * 16 + i % 16 * 64 + 4 * place) * 4, 16).unpack('c*')
+        codes.zip(sixteen) { |code, value| assert_in_delta value / scale, code, 0.51, label }
+        (@sum ||= []) << codes.sum
+        assert_equal @sum.pop + @sum.pop, blocks.byteslice((from + i / 16 * 72 * 16 + 1024 + 8 * place + i / 2 % 8) * 4, 4).unpack1('l'), label if i.odd?
+      end
     end
   end
 

@@ -11,8 +11,8 @@
 // muse_norm_scalar quantizes it. It stands for decode's op 13 and the norm
 // unit after it. BATCH: the splits whose means load at once.
 // PROMPT: batches of many rows, over muse_full_attention's PROMPT partials of
-// the rows from `first` on; each row's Q8 blocks, qx_stride words after the
-// ones of the row before, are ten words for 32 values, as decode's.
+// the rows from `first` on; their Q8 input lies as muse_norm_blocks leaves
+// it, each sixteen rows where the first one's blocks of qx_stride words would.
 #ifndef BATCH
 #define BATCH 8
 #endif
@@ -115,13 +115,14 @@ void main() {
     codes|=subgroupShuffleXor(codes,1);
     sum=subgroupClusteredAdd(sum,4);
 #ifdef PROMPT
-    uint sixteen=lane/2, block=p.qx+row*p.qx_stride+sixteen/2*10;
-    if(odd==0) [[unroll]] for(uint i=0;i<4;i++) w[block+1+sixteen%2*4+i]=codes[i];
-    if(lane%4==0) { w[block]=floatBitsToUint(scale); w[block+9]=uint(sum); }
+    const uint packed=16, first=p.qx+row/16*16*p.qx_stride, place=row%16;
 #else
-    uint sixteen=lane/2, group=p.qx+sixteen/16*72*p.packed;
-    if(odd==0) quads[group/4+sixteen%16*p.packed+token]=codes;
-    if(lane%4==0) w[group+64*p.packed+8*token+sixteen/2%8]=uint(sum);
-    if(lane==0) w[p.qx+p.heads*DIM/256*72*p.packed+token]=floatBitsToUint(scale);
+#define packed p.packed
+#define first p.qx
+#define place token
 #endif
+    uint sixteen=lane/2, group=first+sixteen/16*72*packed;
+    if(odd==0) quads[group/4+sixteen%16*packed+place]=codes;
+    if(lane%4==0) w[group+64*packed+8*place+sixteen/2%8]=uint(sum);
+    if(lane==0) w[first+p.heads*DIM/256*72*packed+place]=floatBitsToUint(scale);
 }

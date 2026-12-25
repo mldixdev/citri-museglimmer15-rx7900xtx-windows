@@ -1,0 +1,208 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_control_flow_attributes : require
+// muse_matrix_int8 for AMD's Windows driver: the same products of the same
+// tiles, 64 rows by 128 tokens per workgroup and 32 by 32 per wave. There
+// each wave unpacks the 4-bit weights of its rows, as three others do; here
+// one thread unpacks them for the four waves, through shared memory, as the
+// activations go. A wave then keeps few registers, so that a compute unit
+// holds two workgroups, and one computes while the other waits.
+//
+// The activations lie as the products take them, sixteen tokens together
+// (see muse_rows): for each 256 columns, sixteen tiles of sixteen columns by
+// sixteen tokens and then the tokens' eight code sums; and after all of them
+// the tokens' scales. Each sixteen tokens start where the first one's Q8
+// blocks would. TOKENS=64: workgroups of half the size, for the rows that
+// whole ones would not share out evenly among the compute units.
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,stats,stats_stride; } p;
+#include "private_words.glsl"
+// Weight tensors start 16-word aligned.
+layout(binding=0,std430) restrict readonly buffer Quads { uvec4 weight_quads[]; };
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+#define ROWS 64
+#ifndef TOKENS
+#define TOKENS 128
+#endif
+#define THREADS (2*TOKENS)
+// Row groups of 32 (a wave's rows) and waves per row group.
+#define RG (ROWS/32)
+#define TG ((THREADS/32)/RG)
+#define STAGE 128
+layout(local_size_x=THREADS) in;
+// A branch that the compiler cannot remove keeps it from joining the steps,
+// whose loads would take registers all at once.
+#define STEP if(p.cols!=0)
+// A stage's operand tiles: for sixteen rows or tokens, eight tiles of sixteen
+// columns, each with its sixteen rows (or tokens) one after another.
+shared uvec4 row_tiles[ROWS*STAGE/16];
+shared uvec4 token_tiles[TOKENS*STAGE/16];
+// Sum of each token's codes over 256 columns.
+shared int totals[TOKENS];
+shared int32_t layout_probe[256];
+#ifdef SWIGLU
+// Each row group's per-token partial statistics.
+shared vec2 partial_stats[RG][TOKENS];
+#endif
+
+// The weight row at row r of a workgroup's first row row0.
+uint weight_row(uint row0,uint r,out uint base) {
+#ifdef SWIGLU
+    base=(r%32)<16 ? p.a : p.b;
+    return row0/2+(r/32)*16+r%16;
+#else
+    base=p.a;
+    return row0+r;
+#endif
+}
+
+// What a thread moves to shared memory in stage s, columns 128s to 128s+127:
+// 32 columns of some rows, their codes in four words, and four rows of token
+// tiles; and in a group's first stage, half of a token's code sums.
+#define ROW_PARTS (ROWS*4/THREADS)
+struct Staged { uvec4 row[ROW_PARTS]; uvec4 token[4]; ivec4 total; };
+uint row_at[ROW_PARTS], token_at[4], total_at;
+void fetch(uint s,out Staged d) {
+    [[unroll]] for(uint r=0;r<ROW_PARTS;r++) d.row[r]=weight_quads[row_at[r]+64*s];
+    [[unroll]] for(uint r=0;r<4;r++) d.token[r]=weight_quads[token_at[r]+s/2*288+s%2*128];
+    d.total=ivec4(weight_quads[total_at+s/2*288]);
+}
+void store(uint s,Staged d) {
+    uint tid=gl_LocalInvocationIndex;
+    if(s%2==0) {
+        int total=d.total.x+d.total.y+d.total.z+d.total.w;
+        total+=subgroupShuffleXor(total,1);
+        if(tid%2==0) totals[tid/2]=total;
+    }
+    [[unroll]] for(uint r=0;r<ROW_PARTS;r++) {
+        uint line=(tid+THREADS*r)/4, at=(line/16*8+2*(tid%4))*16+line%16;
+        uvec4 low=d.row[r]&0x0f0f0f0fu, high=(d.row[r]>>4)&0x0f0f0f0fu;
+        row_tiles[at]=uvec4(low.x,high.x,low.y,high.y);
+        row_tiles[at+16]=uvec4(low.z,high.z,low.w,high.w);
+    }
+    [[unroll]] for(uint r=0;r<4;r++) token_tiles[tid+THREADS*r]=d.token[r];
+}
+
+// One stage: CUR's words go to shared memory, the next stage's load into NEXT,
+// and the sums take CUR's products.
+#define RUN_STAGE(S,CUR,NEXT) { \
+    barrier(); \
+    store(S,CUR); \
+    barrier(); \
+    fetch(min((S)+1,stages-1),NEXT); \
+    [[unroll]] for(uint k=0;k<STAGE/16;k++) STEP { \
+        MAT(int8_t,gl_MatrixUseA) rows[2]; \
+        MAT(int8_t,gl_MatrixUseB) tokens[2]; \
+        [[unroll]] for(uint r=0;r<2;r++) coopMatLoad(rows[r],row_tiles,row_tile+(8*r+k)*16,1,gl_CooperativeMatrixLayoutRowMajor); \
+        [[unroll]] for(uint c=0;c<2;c++) coopMatLoad(tokens[c],token_tiles,token_tile+(8*c+k)*16,1,gl_CooperativeMatrixLayoutColumnMajor); \
+        [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<2;c++) sums[r][c]=coopMatMulAdd(rows[r],tokens[c],sums[r][c]); \
+    } }
+
+void main() {
+    uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID, tid=gl_LocalInvocationIndex;
+    // Neighbouring workgroups share rows, so weight tiles mostly hit cache.
+    uint token_groups=gl_NumWorkGroups.y;
+    uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint row0=(linear/token_groups)*ROWS, token0=(linear%token_groups)*TOKENS;
+    uint wave_row=(wave/TG)*32, wave_token=(wave%TG)*32;
+    uint blocks=p.cols/32, stages=p.cols/STAGE;
+    uint row_tile=wave_row/16*128, token_tile=wave_token/16*128;
+
+    // Check the element layout: accumulator element i of lane l is row
+    // 2i+l/16 and column l%16.
+    for(uint i=tid;i<256;i+=THREADS) layout_probe[i]=int32_t(i);
+    barrier();
+    bool expected;
+    {
+        MAT(int32_t,gl_MatrixUseAccumulator) index;
+        coopMatLoad(index,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        bool ok=index.length()==8;
+        for(uint i=0;i<8 && ok;i++) ok=uint(index[i])==(2*i+lane/16)*16+lane%16;
+        expected=subgroupAll(ok);
+    }
+
+    MAT(float,gl_MatrixUseAccumulator) acc[2][2];
+    [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<2;c++) acc[r][c]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+    uint factor_at[2];
+    {
+        uint base, wr;
+        [[unroll]] for(uint r=0;r<ROW_PARTS;r++) {
+            wr=weight_row(row0,(tid+THREADS*r)/4,base);
+            row_at[r]=(base+wr/16*(blocks*66))/4+16*(tid%4)+wr%16;
+        }
+        [[unroll]] for(uint r=0;r<2;r++) {
+            wr=weight_row(row0,wave_row+16*r,base);
+            factor_at[r]=base+wr/16*(blocks*66)+blocks*64;
+        }
+        [[unroll]] for(uint r=0;r<4;r++) token_at[r]=(p.qx+(token0+(tid+THREADS*r)/128*16)*blocks*10)/4+(tid+THREADS*r)%128;
+        total_at=(p.qx+(token0+tid/32*16)*blocks*10)/4+256+tid%32;
+    }
+    // Stages alternate between two register buffers. A group of 256 columns
+    // is two stages; its sums start at zero and fold into FP32 after them.
+    Staged even, odd;
+    fetch(0,even);
+    for(uint g=0;g<stages/2;g++) {
+        // The group's factors of the wave's rows, a word each.
+        uint factors[2][16];
+        [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint i=0;i<16;i++) factors[r][i]=private_words[factor_at[r]+16*g+i];
+        MAT(int32_t,gl_MatrixUseAccumulator) sums[2][2];
+        [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<2;c++) sums[r][c]=MAT(int32_t,gl_MatrixUseAccumulator)(0);
+        RUN_STAGE(2*g,even,odd)
+        RUN_STAGE(2*g+1,odd,even)
+        vec2 f[2][8];
+        [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint i=0;i<8;i++) f[r][i]=unpackHalf2x16(lane<16 ? factors[r][2*i] : factors[r][2*i+1]);
+        [[unroll]] for(uint c=0;c<2;c++) {
+            float total=float(totals[wave_token+16*c+lane%16]);
+            [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint i=0;i<8;i++)
+                acc[r][c][i]+=f[r][i].x*float(sums[r][c][i])+f[r][i].y*total;
+        }
+    }
+    // Scale by each token's activation scale and write token-major rows.
+    float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
+#ifdef SWIGLU
+    uint out0=row0/2+(wave/TG)*16;
+    [[unroll]] for(uint c=0;c<2;c++) {
+        uint column=wave_token+16*c+lane%16, t=token0+column;
+        float xs=uintBitsToFloat(w[p.qx+t/16*16*blocks*10+p.cols/256*1152+t%16]);
+        float ss=0, peak=0;
+        [[unroll]] for(uint i=0;i<8;i++) {
+            float gate=acc[0][c][i]*xs, up=acc[1][c][i]*xs;
+            float h=gate/(1.0+exp(-gate))*up+poison;
+            w[p.outvec+t*p.rows+out0+2*i+lane/16]=floatBitsToUint(h);
+            ss+=h*h;
+            peak=max(peak,abs(h));
+        }
+        ss+=subgroupShuffleXor(ss,16);
+        peak=max(peak,subgroupShuffleXor(peak,16));
+        if(lane<16) partial_stats[wave/TG][column]=vec2(ss,peak);
+    }
+    barrier();
+    {
+        // The two row groups' 32 outputs are a block.
+        uint column=tid%TOKENS;
+        if(tid<TOKENS) {
+            vec2 x=partial_stats[0][column], y=partial_stats[1][column];
+            uint at=p.stats+(token0+column)*p.stats_stride+2*(row0/64);
+            w[at]=floatBitsToUint(x.x+y.x);
+            w[at+1]=floatBitsToUint(max(x.y,y.y));
+        }
+    }
+#else
+    [[unroll]] for(uint c=0;c<2;c++) {
+        uint t=token0+wave_token+16*c+lane%16;
+        float xs=uintBitsToFloat(w[p.qx+t/16*16*blocks*10+p.cols/256*1152+t%16]);
+        [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint i=0;i<8;i++) {
+            uint row=row0+wave_row+16*r+2*i+lane/16;
+            float v=acc[r][c][i]*xs+poison;
+            if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+t*p.rows+row]);
+            w[p.outvec+t*p.rows+row]=floatBitsToUint(v);
+        }
+    }
+#endif
+}
