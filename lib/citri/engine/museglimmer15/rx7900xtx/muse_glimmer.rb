@@ -183,12 +183,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       [kernel, first == STRIP_FORMAT ? rows/32 : groups]
     end
 
+    # Vectors start at whole groups of four words, which muse_norm_scalar_amd
+    # loads together.
+    def reserve(words)
+      @words = (@words + 3) & ~3
+      super
+    end
+
     # The kernels read strips in vectors of four words.
     def weight(name)
       @words = (@words + 15) & ~15 unless @owner || @weights.key?(@layer ? "blk.#{@layer}.#{name}" : name)
       super
     end
-    WAVE32 = (%w[muse_rows2_amd muse_rows4_amd muse_rows8_amd muse_verify_int8_amd muse_verify_swiglu_amd muse_verify_int8_head muse_rows8_head muse_verify_rows8_head tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
+    WAVE32 = (%w[muse_rows2_amd muse_rows4_amd muse_rows8_amd muse_verify_int8_amd muse_verify_swiglu_amd muse_verify_int8_head muse_norm_scalar_amd muse_rows8_head muse_verify_rows8_head tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -685,7 +692,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       [branch ? h : x, qx]
     end
 
-    # The widest row muse_norm_scalar handles.
+    # The widest row muse_norm_scalar and muse_norm_scalar_amd handle.
     NORM_UNIT_WIDTH = 8192
 
     # OPS with each norm unit's run of generic ops replaced by its
@@ -695,7 +702,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def fuse_norm_units(ops, resolve = nil, rows: 1)
       return ops if @norm_units.empty?
       starts = @norm_units.to_h { |first, last, count, params| [first.object_id, [last, count, params]] }
-      kernel = prompt_kernel('muse_norm_scalar')
+      kernel = prompt_kernel(MuseGlimmer.steps? ? 'muse_norm_scalar_amd' : 'muse_norm_scalar')
       result = []
       i = 0
       while i < ops.size

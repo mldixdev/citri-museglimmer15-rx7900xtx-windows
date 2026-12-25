@@ -54,6 +54,37 @@ class MuseStepsTest < Minitest::Test
     assert_equal [['muse_rows_swiglu8', 19968/32]], schedule(8, 19968, steps: true, pair: true)
   end
 
+  # A norm unit's four generic ops as one dispatch, for a window of ROWS tokens
+  # or, with one, for a decode step: its kernel.
+  def norm_kernel(rows, steps:)
+    graph = Glimmer.allocate
+    first, last = [2, 208, [64]], [0, 26, [33]]
+    graph.instance_variable_set(:@norm_units, [[first, last, 4, [64, 128, 192, 256, 320, 384, 1, 2, 6656]]])
+    graph.instance_variable_set(:@strides, [64, 192, 256, 384].to_h { |at| [at, 6656] })
+    graph.instance_variable_set(:@packed, { 384 => rows })
+    graph.define_singleton_method(:prompt_kernel) { |name, *| name }
+    chosen = Glimmer.method(:steps?)
+    Glimmer.define_singleton_method(:steps?) { steps }
+    op, = graph.send(:fuse_norm_units, [first, [0, 1, [12]], [0, 26, [26]], last], rows: rows)
+    op[0] == :direct ? op[2][0] : op[0]
+  ensure
+    Glimmer.define_singleton_method(:steps?, chosen) if chosen
+  end
+
+  def test_norm_units_take_one_lane_per_block_on_amds_windows_driver
+    [1, 8, 16, 512].each do |rows|
+      assert_equal 'muse_norm_scalar_amd', norm_kernel(rows, steps: true)
+      assert_equal 'muse_norm_scalar', norm_kernel(rows, steps: false)
+    end
+  end
+
+  # muse_norm_scalar_amd loads its operands in vectors of four words.
+  def test_reservations_start_on_whole_vectors
+    graph = Glimmer.allocate
+    graph.instance_variable_set(:@words, 5)
+    assert_equal [8, 12, 20, 24], [1, 7, 2, 64].map { |words| graph.send(:reserve, words) }
+  end
+
   def test_the_steps_refuse_unaligned_activations
     graph = Glimmer.allocate
     graph.instance_variable_set(:@prompt_kernels, { ['muse_verify_int8_amd', 47, 16] => 5, ['muse_verify_int8', 47, 16] => 6 })

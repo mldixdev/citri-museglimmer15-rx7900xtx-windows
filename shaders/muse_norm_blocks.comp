@@ -1,0 +1,86 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+// muse_norm_scalar for AMD's Windows driver, which runs a workgroup on one
+// compute unit: one token's norm unit with a thread per Q8 block of 32
+// elements, instead of 1,024 threads that add across lanes for every block.
+// The operands load at once, in vectors of four words, and the token's totals
+// need two reductions of one value per thread. The totals add in another order
+// than muse_norm_scalar's, so the residual may differ in its last bit. Every
+// schedule of a model (decode steps, prompt batches, windows) uses the same
+// one of the two. Needs wave32; vectors start at multiples of four words.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=0,std430) buffer Vectors { vec4 vectors[]; };
+layout(binding=0,std430) buffer Quads { uvec4 quads[]; };
+// As muse_norm_scalar's; width: a multiple of 32, at most 8,192.
+layout(push_constant) uniform Params { uint branch,branch_weight,residual,sum,norm_weight,qx,post_eps,eps,width,
+    branch_stride,residual_stride,sum_stride,qx_stride,packed; } p;
+shared vec2 parts[16];   // each wave's totals, for both reductions
+// Round to FP16 precision with ties to even, as decode.comp's half_rtne.
+float half_rtne(float v) {
+    uint bits=floatBitsToUint(v);
+    float n=uintBitsToFloat((bits+4095u+((bits>>13)&1u))&0xffffe000u);
+    if(abs(n)>65504.0) n=sign(v)*uintBitsToFloat(0x7f800000u);
+    if(abs(v)<1.0/16384.0) n=roundEven(v*16777216.0)*(1.0/16777216.0);
+    return n;
+}
+// The token's sum of squares and largest magnitude over all lanes.
+vec2 reduce(uint from,float squares,float peak) {
+    parts[from+gl_SubgroupID]=vec2(subgroupAdd(squares),subgroupMax(peak));
+    barrier();
+    vec2 x[8];
+    [[unroll]] for(uint i=0;i<8;i++) x[i]=parts[from+i];
+    [[unroll]] for(uint i=1;i<8;i++) x[0]=vec2(x[0].x+x[i].x,max(x[0].y,x[i].y));
+    return x[0];
+}
+void main() {
+    uint lane=gl_LocalInvocationIndex, blocks=p.width/32, token=gl_WorkGroupID.y, at=min(lane,blocks-1)*8;
+    bool used=lane<blocks;
+    uint branch=(p.branch+token*p.branch_stride)/4+at, residual=(p.residual+token*p.residual_stride)/4+at, sum=(p.sum+token*p.sum_stride)/4+at;
+    vec4 x[8], b[8], post[8], next[8];
+    [[unroll]] for(uint k=0;k<8;k++) x[k]=vectors[residual+k];
+    if(p.branch!=0) [[unroll]] for(uint k=0;k<8;k++) { b[k]=vectors[branch+k]; post[k]=vectors[p.branch_weight/4+at+k]; }
+    if(p.norm_weight!=0) { [[unroll]] for(uint k=0;k<8;k++) next[k]=vectors[p.norm_weight/4+at+k]; }
+    else { [[unroll]] for(uint k=0;k<8;k++) next[k]=vec4(1.0); }
+    if(p.branch!=0) {
+        float squares=0;
+        [[unroll]] for(uint k=0;k<8;k++) squares+=dot(b[k],b[k]);
+        float inverse=inversesqrt(reduce(0,used ? squares : 0.0,0).x/float(p.width)+uintBitsToFloat(p.post_eps));
+        [[unroll]] for(uint k=0;k<8;k++) x[k]+=b[k]*post[k]*inverse;
+    }
+    if(p.sum!=0 && used) [[unroll]] for(uint k=0;k<8;k++) vectors[sum+k]=x[k];
+    if(p.qx==0) return;
+    float squares=0, peak=0;
+    [[unroll]] for(uint k=0;k<8;k++) {
+        squares+=dot(x[k],x[k]);
+        x[k]*=next[k];
+        vec4 y=abs(x[k]);
+        peak=max(max(peak,y.x),max(y.y,max(y.z,y.w)));
+    }
+    vec2 stats=reduce(8,used ? squares : 0.0,used ? peak : 0.0);
+    // Without wave32 the reductions would miss waves: poison the output.
+    float poison=gl_SubgroupSize==32 ? 0.0 : uintBitsToFloat(0x7fc00000u);
+    float inverse=p.eps!=0 ? inversesqrt(stats.x/float(p.width)+uintBitsToFloat(p.eps)) : 1.0;
+    float scale=half_rtne(max(inverse*stats.y/127.0,1.0/16777216.0))+poison, factor=inverse/scale;
+    if(!used) return;
+    int total=0;
+    uvec4 codes[2];
+    [[unroll]] for(uint k=0;k<8;k++) {
+        ivec4 c=ivec4(clamp(roundEven(x[k]*factor),-127.0,127.0));
+        total+=c.x+c.y+c.z+c.w;
+        codes[k/4][k%4]=(uint(c.x)&255u)|((uint(c.y)&255u)<<8)|((uint(c.z)&255u)<<16)|(uint(c.w)<<24);
+    }
+    if(p.packed!=0) {
+        uint group=p.qx+(lane/8)*72*p.packed;
+        [[unroll]] for(uint k=0;k<2;k++) quads[group/4+((lane%8)*2+k)*p.packed+token]=codes[k];
+        w[group+64*p.packed+8*token+lane%8]=uint(total);
+        if(lane==0) w[p.qx+(p.width/256)*72*p.packed+token]=floatBitsToUint(scale);
+    } else {
+        uint q=p.qx+token*p.qx_stride+lane*10;
+        w[q]=floatBitsToUint(scale);
+        [[unroll]] for(uint k=0;k<8;k++) w[q+1+k]=codes[k/4][k%4];
+        w[q+9]=uint(total);
+    }
+}
