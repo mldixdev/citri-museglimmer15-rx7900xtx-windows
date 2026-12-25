@@ -176,6 +176,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
+    # Tokens copied from the context, as a tree of one branch.
+    class Chain < Tree
+      def initialize(ids)
+        @ids, @parents = ids, [nil, *0...ids.size-1]
+      end
+    end
+
     # Whether rounds draft a Tree (CITRI_DRAFT_TREE=0 selects the chains of
     # propose, for comparison).
     def self.trees? = ENV['CITRI_DRAFT_TREE'] != '0'

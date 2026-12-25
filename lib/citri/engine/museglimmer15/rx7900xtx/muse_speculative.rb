@@ -3,6 +3,7 @@ require_relative 'muse_verifier'
 require_relative 'muse_drafter'
 require_relative 'muse_sampling'
 require_relative 'dflash2'
+require_relative 'copy_draft'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   # Runs the Muse Glimmer drafter on the target's device. Committed rows
@@ -143,9 +144,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # the anchor and up to width-1 proposals, a DFlash2::Tree, in one pass.
   # Yields each emitted token, at most limit, and stops at an
   # end-of-generation token. The anchor's deferred injection must be pending
-  # in the drafter.
+  # in the drafter. copy: a CopyDraft that holds the tokens before the
+  # anchor; a round that can copy its draft from them skips the drafter.
   module MuseDFlash
-    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, min_survival)
+    # Whether rounds copy drafts (CITRI_COPY=0 leaves all to the drafter).
+    def self.copies? = DFlash2.trees? && ENV['CITRI_COPY'] != '0'
+
+    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, min_survival, copy: nil)
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
@@ -162,7 +167,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         t = clock.call
         fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
         tree = nil
-        if fits && DFlash2.trees?
+        copy&.push(anchor)
+        copied = copy.propose(fits-1) if copy && fits
+        if copied
+          # The drafter still needs the last round's features.
+          d.flush_injection
+          tree = DFlash2::Chain.new([anchor, *copied])
+          ids = tree.ids
+        elsif fits && DFlash2.trees?
           tree = DFlash2::Tree.new(d, pos, anchor, fits)
           ids = tree.ids
         else
@@ -197,7 +209,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         end
         accepted += path.size-1
         proposed += ids.size-1
-        path.drop(1).each { |row| live = emit.call(ids[row]); break unless live }
+        path.drop(1).each { |row| copy&.push(ids[row]); live = emit.call(ids[row]); break unless live }
         anchor = next_id
         live = emit.call(anchor) if live
       end
