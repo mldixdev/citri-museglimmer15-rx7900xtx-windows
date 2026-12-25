@@ -195,7 +195,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @words = (@words + 15) & ~15 unless @owner || @weights.key?(@layer ? "blk.#{@layer}.#{name}" : name)
       super
     end
-    WAVE32 = (%w[muse_rows2_amd muse_rows4_amd muse_rows8_amd muse_verify_int8_amd muse_verify_swiglu_amd muse_verify_int8_head muse_norm_scalar_amd muse_window_attention_amd muse_full_attention_amd muse_full_attention8_amd muse_merge_attention_amd muse_merge_attention16_amd muse_prompt_full_attention_amd muse_prompt_merge_attention_amd muse_rows8_head muse_verify_rows8_head tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_matrix_steps_amd muse_matrix_steps_tail_amd muse_matrix_steps_swiglu_amd muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
+    WAVE32 = (%w[muse_rows2_amd muse_rows4_amd muse_rows8_amd muse_verify_int8_amd muse_verify_swiglu_amd muse_verify_int8_head muse_norm_scalar_amd muse_window_attention_amd muse_full_attention_amd muse_full_attention8_amd muse_merge_attention_amd muse_merge_attention16_amd muse_prompt_full_attention_amd muse_prompt_window_attention_amd muse_prompt_merge_attention_amd muse_rows8_head muse_verify_rows8_head tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_matrix_steps_amd muse_matrix_steps_tail_amd muse_matrix_steps_swiglu_amd muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -464,7 +464,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The kernels arranged for AMD's Windows driver load these parameters'
     # vectors four words at a time: the projections their activations (the
     # second one).
-    VECTORS = { /\Amuse_norm_scalar_amd/ => 0..4, /\Amuse_(window|full|prompt_full)_attention8?_amd/ => 0..3, /\Amuse_(prompt_)?merge_attention(16)?_amd/ => 0..3,
+    VECTORS = { /\Amuse_norm_scalar_amd/ => 0..4, /\Amuse_(prompt_)?(window|full)_attention8?_amd/ => 0..3, /\Amuse_(prompt_)?merge_attention(16)?_amd/ => 0..3,
                 /_amd\z|\Amuse_verify_int8_head\z/ => 1..1 }.freeze
     def check_activations(dispatches)
       dispatches.each do |kernel, params, *|
@@ -578,18 +578,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # positions: 11.45 ms with 12, 11.6 with 24 and 11.8 with 32) and need
     # more memory for their partials.
     PROMPT_SPLITS = 12
+    # Those of a sliding window: 192 workgroups.
+    PROMPT_WINDOW_SPLITS = 3
     # A window of W positions touches (W + 29)/16 + 1 tiles from sixteen rows.
     def joined_splits(args)
-      return ((args[11] + 29)/16 + WINDOW_TILES)/WINDOW_TILES unless args[10].zero?
-      @batch > 16 ? PROMPT_SPLITS : SHORT_FULL_SPLITS
+      return args[10].zero? ? PROMPT_SPLITS : PROMPT_WINDOW_SPLITS if @batch > 16
+      args[10].zero? ? SHORT_FULL_SPLITS : ((args[11] + 29)/16 + WINDOW_TILES)/WINDOW_TILES
     end
 
     # Verification windows on AMD's Windows driver: attention kernels of
     # their own, and one more that merges the splits, applies the gate and
     # quantizes the output projection's input, in place of op 13 and the norm
     # unit after it. The merge op takes the unit's Q8 output as operands 14
-    # and 15, which placement then sees from there on. Prompt batches do so
-    # over full caches.
+    # and 15, which placement then sees from there on. Prompt batches run
+    # kernels of theirs in the same way.
     def join_attention(ops)
       @joined = {}
       return ops unless (@batch.between?(2, 16) || (@batch % 16).zero?) && MuseGlimmer.steps? && prompt_attention_waves == 8 && !noncausal?
@@ -618,7 +620,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       dim, kvheads, repeat, _, _, ring, = op[2].drop(5)
       # What the kernels are written for: 32 heads over two K/V heads, and rings of whole tiles.
       return unless [dim, kvheads, repeat] == [128, 2, 16] && (ring % 16).zero? && joined_splits(op[2]) <= MERGED_SPLITS
-      return if @batch > 16 && ring.positive?
+      # Prompt batches take a ring in whole chunks of 32 positions.
+      return if @batch > 16 && (ring % 32).nonzero?
       branch, _, vector, sum, weight, qx, _, eps, width = unit = unit[2][1].unpack('L16')
       packed = unit[13]
       [qx, packed] if [branch, sum, weight, eps].all?(&:zero?) && vector == merge[2][3] && width == 32*dim && packed.positive?
@@ -631,9 +634,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         slots, gate, qx = @partial_slots.fetch(partial), merge[2], merge[14]
         (0...@batch).step(slots) do |first|
           count = [slots, @batch-first].min
-          params = [q, k, v, partial, pos, heads, kvheads, splits, 0, 0, @batch, 0, first]
-          @prompt_dispatches << [prompt_kernel('muse_prompt_full_attention_amd', [0, 0]), params.fill(0, params.size...16).pack('L16'), [splits, kvheads], (count+15)/16]
-          params = [partial, gate, 0, qx, @strides.fetch(qx), pos, @batch, heads, splits, 0, 0, 0, first]
+          params = [q, k, v, partial, pos, heads, kvheads, splits, ring, window, @batch, 0, first]
+          @prompt_dispatches << [prompt_kernel(ring.zero? ? 'muse_prompt_full_attention_amd' : 'muse_prompt_window_attention_amd', [0, 0]), params.fill(0, params.size...16).pack('L16'), [splits, kvheads], (count+15)/16]
+          params = [partial, gate, 0, qx, @strides.fetch(qx), pos, @batch, heads, splits, 0, ring, window, first]
           @prompt_dispatches << [prompt_kernel('muse_prompt_merge_attention_amd', [0, 0]), params.fill(0, params.size...16).pack('L16'), 1, count]
         end
         return

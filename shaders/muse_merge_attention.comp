@@ -29,6 +29,7 @@ layout(binding=0,std430) restrict readonly buffer Means { uvec4 means[]; };
 // of a sliding window (ring, window), or 0 for a full cache.
 #ifdef PROMPT
 layout(push_constant) uniform Params { uint partial,gate,result,qx,qx_stride,pos,batch,heads,splits,tiles,ring,window,first; } p;
+#include "muse_prompt_window.glsl"
 #else
 layout(push_constant) uniform Params { uint partial,gate,result,qx,packed,pos,batch,heads,splits,tiles,ring,window; } p;
 #endif
@@ -62,7 +63,9 @@ void main() {
     uint lane=gl_LocalInvocationIndex, head=lane/16, part=lane%16, tile=part/2, odd=lane%2, token=gl_WorkGroupID.y;
 #ifdef PROMPT
     // The splits up to the row's own position.
-    uint row=min(p.first+token,p.batch-1), last=w[p.pos+p.batch-1], used=w[p.pos+row]/(((last+p.splits)/p.splits+31)/32*32)+1;
+    uint row=min(p.first+token,p.batch-1), last=w[p.pos+p.batch-1], used=w[p.pos+row];
+    if(p.ring!=0) used=(used-window_begin(w[p.pos+min(p.first+token/16*16,p.batch-1)]))/window_split()+1;
+    else used=used/(((last+p.splits)/p.splits+31)/32*32)+1;
 #else
 #define row token
     uint base=w[p.pos], last=w[p.pos+p.batch-1], used;

@@ -119,16 +119,18 @@ class MuseAttentionTest < Minitest::Test
 
   # A prompt batch of ROWS, of which the last PADDING repeat the last position,
   # in passes that share the partials' memory.
-  def assert_same_prompt(position, rows, padding: 0, passes: [rows])
+  def assert_same_prompt(position, rows, padding: 0, passes: [rows], full: true)
     positions = Array.new(rows) { |row| position + [row, rows - padding - 1].min }
-    slots, stride = positions.last + 65, 10 * WIDTH / 32
-    inputs = { q: floats(rows * WIDTH, QUERY[true]), k: cache(true, slots), v: cache(true, slots), pos: positions.pack('L*'), gate: floats(rows * WIDTH, 3.0) }
-    old, splits = 8, Glimmer::PROMPT_SPLITS
+    slots, stride = full ? positions.last + 65 : RING, 10 * WIDTH / 32
+    inputs = { q: floats(rows * WIDTH, QUERY[full]), k: cache(full, slots), v: cache(full, slots), pos: positions.pack('L*'), gate: floats(rows * WIDTH, 3.0) }
+    ring, window = full ? [0, 0] : [RING, WINDOW]
+    old, splits = full ? [8, Glimmer::PROMPT_SPLITS] : [1, Glimmer::PROMPT_WINDOW_SPLITS]
     at, words = {}, 64
-    inputs.transform_values { |bytes| bytes.bytesize / 4 }.merge(partial: rows * HEADS * [old * (DIM + 2), splits * 65].max, out: rows * WIDTH, qx: rows * stride)
+    inputs.transform_values { |bytes| bytes.bytesize / 4 }.merge(partial: rows * HEADS * [old * (DIM + 2), splits * 64 + (splits + 3) / 4 * 4].max, out: rows * WIDTH, qx: rows * stride)
           .each { |name, count| at[name] = words; words += (count + 63) / 64 * 64 }
-    size = ((positions.last + old) / old + 31) / 32 * 32
-    partials, = run_steps([['muse_prompt_attention_full', [*at.values_at(:q, :k, :v, :partial, :pos), HEADS, KVHEADS, old, 0, 0, 0, 0, rows], [old, rows / 16, 4]]],
+    size = full ? ((positions.last + old) / old + 31) / 32 * 32 : 1 << 20
+    partials, = run_steps([[full ? 'muse_prompt_attention_full' : 'muse_prompt_attention',
+                            [*at.values_at(:q, :k, :v, :partial, :pos), HEADS, KVHEADS, old, full ? 0 : RING, ring, window, 0, rows], [old, rows / 16, 4]]],
                           inputs, { partial: rows * HEADS * old * (DIM + 2) }, at, words)
     partials, gates = partials.unpack('e*'), inputs[:gate].unpack('e*')
     # Each row merges the splits up to its own position.
@@ -138,14 +140,14 @@ class MuseAttentionTest < Minitest::Test
 
     first = 0
     steps = passes.flat_map do |count|
-      attention = [*at.values_at(:q, :k, :v, :partial, :pos), HEADS, KVHEADS, splits, 0, 0, rows, 0, first]
-      join = [*at.values_at(:partial, :gate, :out, :qx), stride, at[:pos], rows, HEADS, splits, 0, 0, 0, first]
+      attention = [*at.values_at(:q, :k, :v, :partial, :pos), HEADS, KVHEADS, splits, ring, window, rows, 0, first]
+      join = [*at.values_at(:partial, :gate, :out, :qx), stride, at[:pos], rows, HEADS, splits, 0, ring, window, first]
       first += count
-      [['muse_prompt_full_attention_amd', attention, [splits, count / 16, KVHEADS]], ['muse_prompt_merge_attention_amd', join, [1, count, 1]]]
+      [[full ? 'muse_prompt_full_attention_amd' : 'muse_prompt_window_attention_amd', attention, [splits, count / 16, KVHEADS]], ['muse_prompt_merge_attention_amd', join, [1, count, 1]]]
     end
     out, blocks = run_steps(steps, inputs, { out: rows * WIDTH, qx: rows * stride }, at, words)
     out = out.unpack('e*')
-    label = "prompt, #{rows} rows at #{position}, passes of #{passes}"
+    label = "#{full ? 'full cache' : 'window'}, prompt, #{rows} rows at #{position}, passes of #{passes}"
     refute out.any?(&:nan?), "#{label}: NaN"
     assert_operator out.zip(expected).map { |a, b| (a - b).abs }.max, :<, TOLERANCE, label
     # Each sixteen rows' codes, sums and scales, from where the first one's blocks would start.
@@ -169,6 +171,14 @@ class MuseAttentionTest < Minitest::Test
     assert_same_prompt(350, 128)
     assert_same_prompt(1_530, 64, padding: 27)
     assert_same_prompt(700, 48, passes: [32, 16])
+  end
+
+  # From an empty window, while it fills, once the rows leave its start
+  # behind, and across the ring's end; padded; and in passes.
+  def test_a_prompt_batch_over_a_window
+    [0, 1_000, 2_020, 2_500, 5_003].each { |position| assert_same_prompt(position, 64, full: false) }
+    assert_same_prompt(7_665, 128, full: false, padding: 27)
+    assert_same_prompt(2_040, 48, full: false, passes: [32, 16])
   end
 
   # From an empty cache, across the ring's end, and where the first rows see
