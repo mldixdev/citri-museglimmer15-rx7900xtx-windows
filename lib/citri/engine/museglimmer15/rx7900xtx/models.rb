@@ -13,6 +13,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     UNSLOTH_QUANTS = %w[IQ2_XXS IQ2_XS IQ2_M IQ3_XXS IQ3_M IQ4_XS Q2_K_XL Q3_K_XL Q4_K_XL]
     # Those whose Q4_K matrices can be recoded for the faster kernels.
     RECODABLE_QUANTS = %w[Q4_K_XL]
+    # Meta's files, as this port was tested: the commit, and each one's size
+    # and SHA-256.
+    META_COMMIT = '916bf4e6737f6e99751310a7d4c569f21da516aa'
+    META_FILES = {
+      'Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf' => {size: 15_686_273_440, sha256: 'ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91'},
+      'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf' => {size: 1_883_980_192, sha256: 'f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2'},
+      'mmproj-Muse-Glimmer-1.5-30B-INT4.gguf' => {size: 1_664_293_760, sha256: '7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827'}
+    }.freeze
     PRESETS = {
       'meta:int4' => {repo: META, model: 'Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',
                       draft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', mmproj: 'mmproj-Muse-Glimmer-1.5-30B-INT4.gguf', recode: true}
@@ -37,10 +45,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         raise ArgumentError, '--enable-vision needs a preset model; give --mmproj FILE' if vision == true && !mmproj
         return [model, draft.is_a?(String) ? draft : nil, vision == false ? nil : mmproj, recode != false]
       end
-      target = Citri::HFCache.fetch(preset[:repo], preset[:model])
-      draft = Citri::HFCache.fetch(preset[:repo], preset[:draft]) unless draft == false || draft.is_a?(String)
-      mmproj ||= Citri::HFCache.fetch(preset[:repo], preset[:mmproj]) unless vision == false
+      target = fetch(preset, :model)
+      draft = fetch(preset, :draft) unless draft == false || draft.is_a?(String)
+      mmproj ||= fetch(preset, :mmproj) unless vision == false
       [target, draft || nil, vision == false ? nil : mmproj, recode.nil? ? preset[:recode] : recode]
+    end
+
+    def fetch(preset, part)
+      pin = preset[:repo] == META ? {commit: META_COMMIT, **META_FILES.fetch(preset[part])} : {}
+      Citri::HFCache.fetch(preset[:repo], preset[part], **pin)
     end
   end
 end

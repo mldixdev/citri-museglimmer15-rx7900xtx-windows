@@ -1,6 +1,7 @@
 require 'fileutils'
 require 'json'
 require 'net/http'
+require 'openssl'
 require 'pathname'
 require 'uri'
 
@@ -9,10 +10,10 @@ module Citri
   # cache as llama.cpp and huggingface_hub keep them, so either can reuse the
   # other's downloads. A file is fetched as of the commit main points to; the
   # commit is looked up on each call, and the last one seen is used when the
-  # Hub cannot be reached.
+  # Hub cannot be reached. A caller may name the commit instead.
   #
   #   blobs/<content hash>                 the bytes, stored once
-  #   snapshots/<commit>/<path> -> blob    each commit's view of the files
+  #   snapshots/<commit>/<path> -> blob    each commit's view of the files (see link)
   #   refs/main                            the last commit main pointed to
   module HFCache
     PARTIAL = '.downloadInProgress'.freeze
@@ -34,25 +35,45 @@ module Citri
     end
 
     # The local path of +path+ in +repo+ ("owner/name"), downloaded if needed.
-    def fetch(repo, path)
+    # With a commit and the file's size and SHA-256 there, nothing but the
+    # file itself is asked for.
+    def fetch(repo, path, commit: nil, size: nil, sha256: nil)
       raise ArgumentError, "invalid repository: #{repo}" unless repo.match?(%r{\A[\w.-]+/[\w.-]+\z})
       raise ArgumentError, "invalid path: #{path}" if path.split('/').any? { |p| ['', '.', '..'].include?(p) }
       dir = File.join(root, "models--#{repo.sub('/', '--')}")
-      commit = commit(repo, dir)
+      commit ||= self.commit(repo, dir)
       final = File.join(dir, 'snapshots', commit, path)
-      return final if File.exist?(final)
+      return final if whole?(final, size)
       raise IOError, "#{repo}/#{path} is not in the Hugging Face cache, and the Hub is unreachable" if offline?
-      entry = tree(repo, commit).find { |f| f['path'] == path } or raise ArgumentError, "#{repo} has no #{path}"
-      oid = entry.dig('lfs', 'oid') || entry.fetch('oid')
+      unless size && sha256
+        entry = tree(repo, commit).find { |f| f['path'] == path } or raise ArgumentError, "#{repo} has no #{path}"
+        size, sha256 = entry.fetch('size'), entry.dig('lfs', 'oid')
+      end
+      oid = sha256 || entry.fetch('oid')
       blob = File.join(dir, 'blobs', oid)
       lock(dir, oid) do
-        download("#{endpoint}#{repo}/resolve/#{commit}/#{path}", blob, entry.fetch('size'), path) unless File.exist?(blob)
-        unless File.exist?(final)
-          FileUtils.mkdir_p(File.dirname(final))
-          File.symlink(relative(blob, File.dirname(final)), final)
+        unless whole?(final, size)
+          download("#{endpoint}#{repo}/resolve/#{commit}/#{path}", blob, size, path, sha256) unless whole?(blob, size)
+          link(blob, final)
         end
       end
       final
+    end
+
+    def whole?(file, size) = File.exist?(file) && (!size || File.size(file) == size)
+
+    # Symbolic links, as the other tools make them. Windows keeps those for
+    # administrators and developers: there, a hard link, or on a disk without
+    # links the file itself, which then has no blob.
+    def link(blob, final)
+      FileUtils.mkdir_p(File.dirname(final))
+      FileUtils.rm_f(final)
+      return File.symlink(relative(blob, File.dirname(final)), final) unless Gem.win_platform?
+      begin
+        File.link(blob, final)
+      rescue SystemCallError
+        File.rename(blob, final)
+      end
     end
 
     # The commit main points to now, or the last one seen when offline.
@@ -121,12 +142,18 @@ module Citri
 
     # Downloads into a partial file next to the blob; an interrupted download
     # resumes from it.
-    def download(url, blob, size, name)
+    def download(url, blob, size, name, sha256)
       partial = blob + PARTIAL
       FileUtils.mkdir_p(File.dirname(blob))
       done = File.exist?(partial) ? File.size(partial) : 0
       done = 0 if done > size
-      return File.rename(partial, blob) if done == size
+      receive(url, partial, done, size, name) if done < size
+      raise IOError, "#{name}: downloaded #{File.size(partial)} of #{size} bytes" unless File.size(partial) == size
+      check(partial, sha256, name)
+      File.rename(partial, blob)
+    end
+
+    def receive(url, partial, done, size, name)
       range = done.positive? ? {'range' => "bytes=#{done}-"} : {}
       reported = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       request(URI(url), range) do |response|
@@ -146,8 +173,18 @@ module Citri
         end
       end
       $stderr.puts
-      raise IOError, "#{name}: downloaded #{File.size(partial)} of #{size} bytes" unless File.size(partial) == size
-      File.rename(partial, blob)
+    rescue Errno::ENOSPC
+      raise IOError, format('the disk is full: %s needs %.1f GB more in %s. Free some space and start again to go on from here, ' \
+                            'or set HF_HOME to a folder on another disk', name, (size - File.size(partial)) / 1e9, root)
+    end
+
+    # Neither the connection nor the disk says when it changes a bit.
+    def check(file, sha256, name)
+      return unless sha256
+      warn "citri: checking #{name}"
+      return if OpenSSL::Digest::SHA256.file(file).hexdigest == sha256
+      File.delete(file)
+      raise IOError, "#{name}: the download was damaged (its SHA-256 is another) and is deleted; start again to download it anew"
     end
 
     # The lock file huggingface_hub and llama.cpp also take for a blob.
