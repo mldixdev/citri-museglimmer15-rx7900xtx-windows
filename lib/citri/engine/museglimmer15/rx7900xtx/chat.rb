@@ -5,6 +5,34 @@ require 'securerandom'
 require_relative 'sampling'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
+  # The tokens of the texts that the latest prompts held. A conversation's next
+  # prompt repeats all but its end, and tokenizing 140,000 tokens took 0.25 s.
+  class TextTokens
+    LIMIT = 16 << 20           # bytes of text: some four million tokens
+
+    def initialize(limit: LIMIT)
+      @limit = limit
+      @tokens = {}             # the text used longest ago first
+      @bytes = 0
+      @lock = Mutex.new
+    end
+
+    # The block tokenizes a text that is not here. Its caller must not change the result.
+    def fetch(text)
+      ids = @lock.synchronize { @tokens[text] = @tokens.delete(text) if @tokens.key?(text) }
+      return ids if ids
+      ids = yield
+      @lock.synchronize do
+        unless @tokens.key?(text) || text.bytesize > @limit
+          @tokens[text] = ids
+          @bytes += text.bytesize
+          @bytes -= @tokens.shift.first.bytesize while @bytes > @limit
+        end
+      end
+      ids
+    end
+  end
+
   # Text turns, images and function calls in the Qwen4 GGUF chat template.
   class Chat
     IMAGE = '<|vision_start|><|image_pad|><|vision_end|>'
@@ -80,8 +108,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # message text only user-defined tokens are matched, as llama.cpp does when
     # not parsing special tokens, so that a message can mention <|im_end|>
     # without ending itself. Without such mentions, the tokens are those of the
-    # unmarked prompt tokenized whole.
-    def self.tokens(vocab, specials, marked)
+    # unmarked prompt tokenized whole. seen: a TextTokens for the text between
+    # special tokens.
+    def self.tokens(vocab, specials, marked, seen = nil)
       text = +''.b
       spans = []
       position = 0
@@ -98,9 +127,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         i && spans[i][0] < to
       end
       pieces = [[0, text.bytesize]]
+      present = present(specials, text)
       specials.each do |id, special, user_defined|
         needle = special.b
-        next if needle.empty? || !text.include?(needle)
+        next unless present.key?(needle)
         pieces = pieces.flat_map do |piece|
           next [piece] if piece.is_a?(Integer)
           from, to = piece
@@ -125,8 +155,26 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       head, tail = ids.first(cut), ids.drop(cut + bare.size)
       head + pieces.flat_map do |piece|
         next [piece] if piece.is_a?(Integer)
-        Vocab.tokens(vocab, text.byteslice(piece[0], piece[1] - piece[0]).force_encoding(Encoding::UTF_8), false, false)
+        between = text.byteslice(piece[0], piece[1] - piece[0]).force_encoding(Encoding::UTF_8)
+        seen ? seen.fetch(between) { Vocab.tokens(vocab, between, false, false) } : Vocab.tokens(vocab, between, false, false)
       end + tail
+    end
+
+    # The texts of special tokens that appear in text, as keys, from one pass per
+    # first two bytes: looking for each of 2,048 took 0.1 s over 140,000 tokens.
+    def self.present(specials, text)
+      texts = specials.map { |_, special, _| special.b }.reject(&:empty?)
+      texts.group_by { |special| special.byteslice(0, 2) }.each_with_object({}) do |(start, group), found|
+        known = group.to_h { |special| [special, true] }
+        sizes = group.map(&:bytesize).uniq
+        at = -1
+        while (at = text.index(start, at + 1))
+          sizes.each do |size|
+            special = text.byteslice(at, size)
+            found[special] = true if known.key?(special)
+          end
+        end
+      end
     end
 
     def parse_call(text)

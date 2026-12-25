@@ -89,6 +89,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @vocab = Vocab.open(model)
     # Longest first, the order in which llama.cpp matches them.
     @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
+    @seen = TextTokens.new
     @message_start, @message_body, @message_end = %w[<|start|> <|message|> <|eom|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length'), device: vision_device) if mmproj
@@ -176,7 +177,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     conversation = MuseChat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), reasoning: effort) if request.chat
     text = request.chat ? conversation.prompt : data['prompt']
     raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
-    ids = request.chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
+    ids = request.chat ? Chat.tokens(@vocab, @specials, text, @seen) : Vocab.tokens(@vocab, text)
     ids, images = with_images(ids, conversation.images) if request.chat
     Prepared.new(ids, sampling, conversation, images || {})
   end
