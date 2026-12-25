@@ -80,6 +80,16 @@ class CopyDraftTest < Minitest::Test
     assert_equal [[0, 1, 2, 3], 1], [path, id]
   end
 
+  # The rows of a table, a run of zeros: the copy goes on into itself.
+  def test_a_text_that_repeats_a_short_piece_goes_on
+    [1, 2, 5, KEY, KEY + 3].each do |period|
+      piece = (1..period).to_a
+      text = [90, 91] + piece*20
+      assert_equal (piece*40)[0, 15], copy(text).propose(15), "period #{period}"
+    end
+    assert_equal [7, 7], copy([-1] + [7]*(KEY + 1)).propose(2)
+  end
+
   # A server follows one conversation after another for days.
   def test_forgets_the_conversations_before
     draft = Copy.new

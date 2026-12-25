@@ -58,10 +58,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       at, size = @previous, @tokens.size
       return unless at && at < size && (1..KEY).all? { |i| @tokens[at-i] == @tokens[size-i] }
       # One by one: a slice would share the array's memory, and the next push
-      # copy all of it. Negative ids are image positions, which only the
-      # prompt can hold.
+      # copy all of it. Past the newest token, the copy goes on into itself.
+      # Negative ids are image positions, which only the prompt can hold.
       ids = []
-      ids << @tokens[at+ids.size] while ids.size < count && at+ids.size < size && !@tokens[at+ids.size].negative?
+      while ids.size < count
+        from = at+ids.size
+        id = from < size ? @tokens[from] : ids[from-size]
+        break if id.negative?
+        ids << id
+      end
       return if ids.empty?
       @drafts += 1
       ids

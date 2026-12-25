@@ -181,6 +181,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def relocate_extra_schedules(resolve)
       super
+      check_activations(@prompt_dispatches)
       @verify.each_value do |schedule|
         schedule[1] = schedule[1].unpack('L*').map(&resolve).pack('L*')
         schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }

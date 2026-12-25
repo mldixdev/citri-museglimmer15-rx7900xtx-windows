@@ -93,7 +93,7 @@ class DraftTreeTest < Minitest::Test
 
   # Copies for some rounds: the target's own likeliest tokens, one of them changed.
   class Copies
-    attr_reader :drafts
+    attr_reader :tokens, :drafts
     def initialize(tokens) = (@tokens, @random, @drafts = tokens.dup, Random.new(5), 0)
     def push(id) = @tokens << id
 
@@ -203,6 +203,8 @@ class DraftTreeTest < Minitest::Test
         out, target, drafter = decode(temperature, 300, seed: seed, copy: copies)
         assert_equal decode(temperature, 300, seed: seed).first, out
         assert_equal [3, 5, 8, *out[0...-1]], target.tokens
+        # The copies' own text is what the target holds, whoever drafted it.
+        assert_equal target.tokens, copies.tokens
         assert_operator copies.drafts, :>, 30
         assert_equal copies.drafts, drafter.flushes
       end
