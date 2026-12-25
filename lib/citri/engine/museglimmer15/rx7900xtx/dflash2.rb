@@ -76,14 +76,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       REST_CHANCE = 0.05
       # The rows of a narrow round. More cost the target WIDE_MS more, and
       # WIDE_MS_PER_POSITION for each position before the round (its
-      # full-context attention; verification at 2,048 to 196,608 positions with
+      # full-context attention; verification at 2,048 to 131,072 positions with
       # AMD's Windows driver). They pay if they are likely to commit
-      # TOKENS_PER_MS for that time: decoding's rate, 0.085, over the share
+      # TOKENS_PER_MS for that time: decoding's rate, 0.13, over the share
       # of the scores' chances that comes true, about 0.7.
       NARROW = 8
-      WIDE_MS = 1.0
-      WIDE_MS_PER_POSITION = 2.95e-5
-      TOKENS_PER_MS = 0.12
+      WIDE_MS = 1.2
+      WIDE_MS_PER_POSITION = 1.75e-5
+      TOKENS_PER_MS = 0.18
       CANDIDATES = MuseDrafter::CANDIDATES
       ROW_BYTES = 4*MuseDrafter::LATTICE_WORDS
 
