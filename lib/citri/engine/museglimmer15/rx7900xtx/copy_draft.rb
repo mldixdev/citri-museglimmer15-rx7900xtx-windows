@@ -31,7 +31,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def follow(tokens)
       kept = common_prefix(tokens)
       if kept < @tokens.size
-        # Entries for the tokens after these stay: propose finds that theirs are gone.
+        # Entries for the tokens after these stay: propose finds that theirs
+        # are gone. Once those of other conversations are the most, all start again.
+        if @follows.size > 2*(tokens.size+BLOCK)
+          @follows.clear
+          kept = 0
+        end
         @tokens.slice!(kept..)
         @previous = nil
         @hash = @tokens.last(KEY).inject(0) { |hash, id| (hash*BASE + id) % MODULUS }

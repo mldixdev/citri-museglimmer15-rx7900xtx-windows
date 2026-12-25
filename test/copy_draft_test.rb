@@ -79,4 +79,17 @@ class CopyDraftTest < Minitest::Test
     path, id, = chain.follow([0, 1, 2, 3], sampling.new([6, 7, 8, 1]), nil)
     assert_equal [[0, 1, 2, 3], 1], [path, id]
   end
+
+  # A server follows one conversation after another for days.
+  def test_forgets_the_conversations_before
+    draft = Copy.new
+    text = nil
+    100.times do |n|
+      text = (0...1000).map { |i| 10_000*n + i }
+      draft.follow([1, 2, 3, *text])
+    end
+    assert_operator draft.instance_variable_get(:@follows).size, :<=, 3*(1003 + Copy::BLOCK)
+    draft.follow([1, 2, 3, *text, 7, *text.first(KEY)])
+    assert_equal text[KEY, 5], draft.propose(5)
+  end
 end
