@@ -20,10 +20,21 @@ class MuseAttentionTest < Minitest::Test
 
   def floats(count, scale) = Array.new(count) { @random.rand(-scale..scale) }.pack('e*')
 
-  # Keys or values: a ring of BF16-like halves, or Q8 blocks of 32 (a scale word, then the codes).
-  def cache(full, slots)
+  # Queries whose scores spread over several units: with small ones, every
+  # output is about the mean of all values and hides a wrong query.
+  QUERY = { true => 6.0, false => 15.0 }.freeze
+  # The outputs reach 2. FP16 values built in one step from a code, a scale and
+  # an offset are up to 0.005 off the exact ones; a wrong query, about 1.
+  TOLERANCE = 1e-2
+
+  # Keys or values: a ring of BF16-like halves, or blocks of 32 (a word of
+  # scale and offset, then 4-bit codes). even: the same scale and offset for all.
+  def cache(full, slots, even: false)
     return Array.new(slots * KVHEADS * DIM) { (@random.rand(2) << 15) | ((15 - @random.rand(1..6)) << 10) | @random.rand(1024) }.pack('S*') unless full
-    Array.new(slots * KVHEADS * DIM / 32) { [0x2400 | (0xc800 << 16)] + Array.new(4) { @random.rand(2**32) } }.flatten.pack('L*')
+    # Scales from 1/16 to 1/4, offsets from -8 to -4.
+    Array.new(slots * KVHEADS * DIM / 32) do
+      [even ? 0x2400 | (0xc800 << 16) : @random.rand(0x2c00..0x3400) | (@random.rand(0xc400..0xc800) << 16)] + Array.new(4) { @random.rand(2**32) }
+    end.flatten.pack('L*')
   end
 
   # Runs STEPS ([kernel, parameters, groups]) over INPUTS; returns the words of OUTPUTS.
@@ -63,7 +74,7 @@ class MuseAttentionTest < Minitest::Test
     parents = Array.new(rows) { |i| i.zero? ? nil : @random.rand([i - 4, 0].max...i) }
     depths, seen = [], []
     parents.each_with_index { |parent, i| depths << (parent ? depths[parent] + 1 : position); seen << ((parent ? seen[parent] : 0) | 1 << i) }
-    inputs = { q: floats(rows * WIDTH, 1.0), k: cache(full, slots), v: cache(full, slots), pos: (position...position + rows).to_a.pack('L*'),
+    inputs = { q: floats(rows * WIDTH, QUERY[full]), k: cache(full, slots, even: low), v: cache(full, slots, even: low), pos: (position...position + rows).to_a.pack('L*'),
                depth: depths.pack('L*'), seen: seen.pack('L*'), gate: floats(rows * WIDTH, 3.0) }
     if low
       inputs[:q] = [-256.0].pack('e') * (rows * WIDTH)
@@ -85,7 +96,7 @@ class MuseAttentionTest < Minitest::Test
                           inputs, { partial: rows * HEADS * old * (DIM + 2) }, at, words)
     expected = merge(partials.unpack('e*'), old, (slots_used + size - 1) / size, inputs[:gate].unpack('e*'), rows)
 
-    splits = Glimmer.allocate.send(:joined_splits, [0] * 10 + [ring, window])
+    splits = Glimmer.allocate.tap { |graph| graph.instance_variable_set(:@batch, rows) }.send(:joined_splits, [0] * 10 + [ring, window])
     attention = [*at.values_at(:q, :k, :v, :partial, :pos), HEADS, KVHEADS, splits, ring, window, rows, 0, *rows_seen]
     join = [*at.values_at(:partial, :gate, :out, :qx), rows, at[:pos], rows, HEADS, splits, full ? 0 : Glimmer::WINDOW_TILES, ring, window]
     kernels = full ? [pair == 2 ? 'muse_full_attention8_amd' : 'muse_full_attention_amd', 'muse_merge_attention16_amd'] : %w[muse_window_attention_amd muse_merge_attention_amd]
@@ -94,7 +105,7 @@ class MuseAttentionTest < Minitest::Test
     out = out.unpack('e*')
     label = "#{full ? 'full cache' : 'window'}, #{rows} rows at #{position}#{', tree' if tree}"
     refute out.any?(&:nan?), "#{label}: NaN"
-    assert_operator out.zip(expected).map { |a, b| (a - b).abs }.max, :<, 4e-3, label
+    assert_operator out.zip(expected).map { |a, b| (a - b).abs }.max, :<, TOLERANCE, label
     scales = packed.byteslice((codes - rows) * 4, rows * 4).unpack('e*')
     rows.times do |row|
       values = out[row * WIDTH, WIDTH]
@@ -104,6 +115,56 @@ class MuseAttentionTest < Minitest::Test
         got.zip(values[sixteen * 16, 16]) { |code, value| assert_in_delta value / scales[row], code, 0.51, label }
       end
     end
+  end
+
+  # A prompt batch of ROWS, of which the last PADDING repeat the last position,
+  # in passes that share the partials' memory.
+  def assert_same_prompt(position, rows, padding: 0, passes: [rows])
+    positions = Array.new(rows) { |row| position + [row, rows - padding - 1].min }
+    slots, stride = positions.last + 65, 10 * WIDTH / 32
+    inputs = { q: floats(rows * WIDTH, QUERY[true]), k: cache(true, slots), v: cache(true, slots), pos: positions.pack('L*'), gate: floats(rows * WIDTH, 3.0) }
+    old, splits = 8, Glimmer::PROMPT_SPLITS
+    at, words = {}, 64
+    inputs.transform_values { |bytes| bytes.bytesize / 4 }.merge(partial: rows * HEADS * [old * (DIM + 2), splits * 65].max, out: rows * WIDTH, qx: rows * stride)
+          .each { |name, count| at[name] = words; words += (count + 63) / 64 * 64 }
+    size = ((positions.last + old) / old + 31) / 32 * 32
+    partials, = run_steps([['muse_prompt_attention_full', [*at.values_at(:q, :k, :v, :partial, :pos), HEADS, KVHEADS, old, 0, 0, 0, 0, rows], [old, rows / 16, 4]]],
+                          inputs, { partial: rows * HEADS * old * (DIM + 2) }, at, words)
+    partials, gates = partials.unpack('e*'), inputs[:gate].unpack('e*')
+    # Each row merges the splits up to its own position.
+    expected = positions.each_with_index.flat_map do |at_row, row|
+      merge(partials[row * HEADS * old * (DIM + 2), HEADS * old * (DIM + 2)], old, at_row / size + 1, gates[row * WIDTH, WIDTH], 1)
+    end
+
+    first = 0
+    steps = passes.flat_map do |count|
+      attention = [*at.values_at(:q, :k, :v, :partial, :pos), HEADS, KVHEADS, splits, 0, 0, rows, 0, first]
+      join = [*at.values_at(:partial, :gate, :out, :qx), stride, at[:pos], rows, HEADS, splits, 0, 0, 0, first]
+      first += count
+      [['muse_prompt_full_attention_amd', attention, [splits, count / 16, KVHEADS]], ['muse_prompt_merge_attention_amd', join, [1, count, 1]]]
+    end
+    out, blocks = run_steps(steps, inputs, { out: rows * WIDTH, qx: rows * stride }, at, words)
+    out = out.unpack('e*')
+    label = "prompt, #{rows} rows at #{position}, passes of #{passes}"
+    refute out.any?(&:nan?), "#{label}: NaN"
+    assert_operator out.zip(expected).map { |a, b| (a - b).abs }.max, :<, TOLERANCE, label
+    (rows * WIDTH / 32).times do |block|
+      scale, codes, sum = blocks.byteslice(block * 40, 40).unpack('ea32l').then { |f, bytes, n| [f, bytes.unpack('c*'), n] }
+      row = out[block * 32 / WIDTH * WIDTH, WIDTH] if (block * 32 % WIDTH).zero?
+      @peak = row.map(&:abs).max if row
+      assert_in_delta @peak / 127, scale, scale * 1e-3, label
+      assert_equal codes.sum, sum, label
+      codes.zip(out[block * 32, 32]) { |code, value| assert_in_delta value / scale, code, 0.51, label }
+    end
+  end
+
+  # From an empty cache; where the batch's first rows see fewer splits than
+  # the last ones; padded; and in passes, the second one shorter.
+  def test_a_prompt_batch
+    assert_same_prompt(0, 64)
+    assert_same_prompt(350, 128)
+    assert_same_prompt(1_530, 64, padding: 27)
+    assert_same_prompt(700, 48, passes: [32, 16])
   end
 
   # From an empty cache, across the ring's end, and where the first rows see

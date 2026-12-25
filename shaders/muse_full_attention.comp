@@ -18,6 +18,10 @@
 // for each chunk's: scores accumulate from minus the origin and pass it by a
 // factor of LIMIT at most, which FP16 weights hold; a chunk that goes further
 // rescales, as the first one does.
+//
+// PROMPT: batches of many rows. A workgroup takes sixteen of them, from
+// `first` on, whose partials follow each other from there; the rows form no
+// tree.
 #ifndef WAVES
 #define WAVES 16
 #endif
@@ -32,7 +36,11 @@ layout(binding=0,std430) restrict readonly buffer Words { uint words[]; };
 layout(binding=0,std430) restrict readonly buffer Quads { uvec4 quads[]; };
 // As muse_window_attention's. A split's slots follow from the last row's
 // position, in whole chunks.
+#ifdef PROMPT
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,ring,window,batch,noncausal,first; } p;
+#else
 layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,ring,window,batch,noncausal,depth,ancestors; } p;
+#endif
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 #define STEP if(p.heads!=0)
 // A chunk's operand tiles: K's (two of 16 keys by eight of 16 channels), then
@@ -50,7 +58,9 @@ MAT(float,gl_MatrixUseAccumulator) sums[8];
 uint last, tree_base, tree_rows;
 bool visible(uint slot,uint position) {
     if(slot>last) return false;
+#ifndef PROMPT
     if(p.ancestors!=0 && slot>=tree_base) return ((tree_rows>>(slot-tree_base))&1u)!=0;
+#endif
     return slot<=position || p.noncausal!=0;
 }
 
@@ -129,6 +139,17 @@ void load(out MAT(float16_t,gl_MatrixUseA) a,uint tile) {
 void main() {
     if(p.batch==0 || p.splits==0) return;
     uint lane=gl_SubgroupInvocationID, split=gl_WorkGroupID.x;
+#ifdef PROMPT
+    const uint span=16u, pair=1u;
+    uint column=lane%16, token=16*gl_WorkGroupID.y+column, half_row=lane/16;
+    uint head=gl_WorkGroupID.z*WAVES+gl_SubgroupID;
+    uint row=min(p.first+token,p.batch-1), position=words[p.pos+row];
+    last=words[p.pos+p.batch-1];
+    tree_base=words[p.pos+min(p.first+16*gl_WorkGroupID.y,p.batch-1)];
+    // No row sees past the group's last one.
+    uint size=((last+p.splits)/p.splits+KEYS-1)/KEYS*KEYS, begin=split*size;
+    uint end=min(begin+size,words[p.pos+min(p.first+16*gl_WorkGroupID.y+15,p.batch-1)]+1);
+#else
     uint span=p.batch<=8 ? 8u : 16u, pair=16u/span;
     uint column=lane%16, token=column%span, half_row=lane/16;
     uint head=(gl_WorkGroupID.z*WAVES+gl_SubgroupID)*pair+column/span;
@@ -137,6 +158,7 @@ void main() {
     tree_base=words[p.pos];
     tree_rows=p.ancestors!=0 ? words[p.ancestors+row] : 0;
     uint size=((last+p.splits)/p.splits+KEYS-1)/KEYS*KEYS, begin=split*size, end=min(begin+size,last+1);
+#endif
     if(begin>=end) return;
 
     MAT(float16_t,gl_MatrixUseB) query[8];

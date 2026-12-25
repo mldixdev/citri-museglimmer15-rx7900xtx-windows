@@ -10,6 +10,9 @@
 // their weights, the output gate, and the projection's int8 input as
 // muse_norm_scalar quantizes it. It stands for decode's op 13 and the norm
 // unit after it. BATCH: the splits whose means load at once.
+// PROMPT: batches of many rows, over muse_full_attention's PROMPT partials of
+// the rows from `first` on; each row's Q8 blocks, qx_stride words after the
+// ones of the row before, are ten words for 32 values, as decode's.
 #ifndef BATCH
 #define BATCH 8
 #endif
@@ -24,7 +27,11 @@ layout(binding=0,std430) restrict readonly buffer Means { uvec4 means[]; };
 // floats, or 0; qx, packed: the Q8 input and the tokens that share it (see
 // muse_rows), or 0; pos: the rows' positions; tiles: of 16 positions per split
 // of a sliding window (ring, window), or 0 for a full cache.
+#ifdef PROMPT
+layout(push_constant) uniform Params { uint partial,gate,result,qx,qx_stride,pos,batch,heads,splits,tiles,ring,window,first; } p;
+#else
 layout(push_constant) uniform Params { uint partial,gate,result,qx,packed,pos,batch,heads,splits,tiles,ring,window; } p;
+#endif
 shared float peaks[16];
 shared vec4 shares[32*SPLITS/4];
 // Round to FP16 precision with ties to even, as decode.comp's half_rtne.
@@ -53,10 +60,16 @@ void main() {
     if(p.batch==0 || p.splits==0) return;
     // One thread per head, sixteen channels and half of them: its eight are 16 tile + odd + 2i.
     uint lane=gl_LocalInvocationIndex, head=lane/16, part=lane%16, tile=part/2, odd=lane%2, token=gl_WorkGroupID.y;
+#ifdef PROMPT
+    // The splits up to the row's own position.
+    uint row=min(p.first+token,p.batch-1), last=w[p.pos+p.batch-1], used=w[p.pos+row]/(((last+p.splits)/p.splits+31)/32*32)+1;
+#else
+#define row token
     uint base=w[p.pos], last=w[p.pos+p.batch-1], used;
     if(p.ring!=0) used=(last/16-(base+1>p.window ? base+1-p.window : 0)/16)/p.tiles+1;
     else used=last/(((last+p.splits)/p.splits+31)/32*32)+1;
-    uint words=(p.splits+3)/4, at=p.partial+token*p.heads*(p.splits*64+words*4), vector=(token*p.heads+head)*DIM;
+#endif
+    uint words=(p.splits+3)/4, at=p.partial+token*p.heads*(p.splits*64+words*4), vector=(row*p.heads+head)*DIM;
     uint mean_at=(at+head*p.splits*64)/4+odd*8+tile, log_at=(at+p.heads*p.splits*64)/4+head*words;
     // The first means load beside the logarithms, whose shares a head's threads pass to each other.
     uvec4 x[2][BATCH];
@@ -101,8 +114,14 @@ void main() {
     }
     codes|=subgroupShuffleXor(codes,1);
     sum=subgroupClusteredAdd(sum,4);
+#ifdef PROMPT
+    uint sixteen=lane/2, block=p.qx+row*p.qx_stride+sixteen/2*10;
+    if(odd==0) [[unroll]] for(uint i=0;i<4;i++) w[block+1+sixteen%2*4+i]=codes[i];
+    if(lane%4==0) { w[block]=floatBitsToUint(scale); w[block+9]=uint(sum); }
+#else
     uint sixteen=lane/2, group=p.qx+sixteen/16*72*p.packed;
     if(odd==0) quads[group/4+sixteen%16*p.packed+token]=codes;
     if(lane%4==0) w[group+64*p.packed+8*token+sixteen/2%8]=uint(sum);
     if(lane==0) w[p.qx+p.heads*DIM/256*72*p.packed+token]=floatBitsToUint(scale);
+#endif
 }
