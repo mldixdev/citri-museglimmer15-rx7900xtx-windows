@@ -1,0 +1,229 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+// Attention over a 4-bit full cache for verification windows on AMD's Windows
+// driver: up to sixteen rows, computed as in muse_prompt_attention (S^T = K
+// Q^T, O^T = V^T P^T) with the partials of muse_window_attention. The driver
+// runs a workgroup on one compute unit, whose two processors hold 192
+// registers for each of 16 waves. Those waves are the 16 query heads of one
+// K/V head, so that a chunk of 32 keys and values is decoded once for all of
+// them (WAVES=8 for windows of up to eight rows, whose waves take two heads).
+//
+// The softmax keeps the largest score so far as its origin without looking
+// for each chunk's: scores accumulate from minus the origin and pass it by a
+// factor of LIMIT at most, which FP16 weights hold; a chunk that goes further
+// rescales, as the first one does.
+#ifndef WAVES
+#define WAVES 16
+#endif
+#define DIM 128
+#define KEYS 32
+#define LIMIT 4096.0
+#define LOG2E 1.4426950408889634
+layout(local_size_x=32*WAVES) in;
+layout(binding=0,std430) buffer Logs { uint values[]; };
+layout(binding=0,std430) buffer Means { uvec4 means[]; };
+layout(binding=0,std430) restrict readonly buffer Words { uint words[]; };
+layout(binding=0,std430) restrict readonly buffer Quads { uvec4 quads[]; };
+// As muse_window_attention's. A split's slots follow from the last row's
+// position, in whole chunks.
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,ring,window,batch,noncausal,depth,ancestors; } p;
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+#define STEP if(p.heads!=0)
+// A chunk's operand tiles: K's (two of 16 keys by eight of 16 channels), then
+// V's (channels by keys). A tile holds the first halves of its sixteen rows,
+// then the second ones, and starts four words after a multiple of 128, so
+// that neither the threads that write it nor the lanes that load it meet in a
+// bank of the shared memory.
+#define TILE 33
+#define VALUES (16*TILE)
+shared uvec4 staged[32*TILE];
+shared float16_t layout_probe[256];
+MAT(float,gl_MatrixUseAccumulator) sums[8];
+#include "muse_attention_partial.glsl"
+
+uint last, tree_base, tree_rows;
+bool visible(uint slot,uint position) {
+    if(slot>last) return false;
+    if(p.ancestors!=0 && slot>=tree_base) return ((tree_rows>>(slot-tree_base))&1u)!=0;
+    return slot<=position || p.noncausal!=0;
+}
+
+// The first half of the waves decode K, a key's 256/WAVES channels per
+// thread; the others V, eight channels of 32/WAVES keys. The cache holds, per
+// key and 32 channels, an FP16 scale and offset and four words of 4-bit codes.
+#define DECODERS (16*WAVES)
+#define PER_KEY (WAVES/2)
+#define GROUPS (32/WAVES)
+uint fetch_at, fetch_last, fetch_code, slot_words;
+void prepare_fetch(uint kvhead) {
+    uint thread=gl_LocalInvocationIndex%DECODERS;
+    bool keys=gl_SubgroupID<WAVES/2;
+    uint key=keys ? thread/PER_KEY : thread/16*GROUPS, group=keys ? thread%PER_KEY*GROUPS/4 : thread%16/4;
+    slot_words=p.kvheads*(DIM/32)*5;
+    uint from=(keys ? p.k : p.v)+(kvhead*(DIM/32)+group)*5;
+    fetch_at=from+key*slot_words;
+    fetch_last=from+last*slot_words;
+    fetch_code=1+(keys ? thread%PER_KEY*GROUPS%4 : thread%4);
+}
+// Slots past the last one, which no row sees, read the last one.
+void fetch(uint chunk,out uint codes[8]) {
+    uint from=chunk*slot_words+fetch_at;
+    if(gl_SubgroupID<WAVES/2) {
+        uint at=min(from,fetch_last);
+        codes[0]=words[at];
+        [[unroll]] for(uint g=0;g<GROUPS;g++) codes[1+g]=words[at+fetch_code+g];
+    } else {
+        [[unroll]] for(uint n=0;n<GROUPS;n++) {
+            uint at=min(from+n*slot_words,fetch_last);
+            codes[2*n]=words[at];
+            codes[2*n+1]=words[at+fetch_code];
+        }
+    }
+}
+// A code in the top bits of 16.0's mantissa reads as 16 + code: codes n and
+// n+4 of a word become two values in one instruction.
+f16vec2 pairs(uint word,uint n) {
+    uint at=n==0 ? word<<6 : n==1 ? word<<2 : n==2 ? word>>2 : word>>6;
+    return unpackFloat2x16((at&0x03c003c0u)|0x4c004c00u);
+}
+float16_t scale_of(uint head) { return unpackFloat2x16(head).x; }
+float16_t offset_of(uint head) { vec2 f=unpackHalf2x16(head); return float16_t(f.x*(f.y-16.0)); }
+void stage(uint codes[8]) {
+    uint thread=gl_LocalInvocationIndex%DECODERS;
+    if(gl_SubgroupID<WAVES/2) {
+        // A tile's rows are keys 0, 8, 1, 9..., so that a lane's scores are eight consecutive keys.
+        uint key=thread/PER_KEY, row=key%8*2+key/8%2, at=(key/16*8+thread%PER_KEY*(16/WAVES))*TILE+row;
+        f16vec2 scale=f16vec2(scale_of(codes[0])), offset=f16vec2(offset_of(codes[0]));
+        [[unroll]] for(uint g=0;g<GROUPS;g++) {
+            uvec4 four;
+            [[unroll]] for(uint n=0;n<4;n++) four[n]=packFloat2x16(fma(pairs(codes[1+g],n),scale,offset));
+            staged[at+g/2*TILE+g%2*16]=four;
+        }
+    } else {
+        uint block=thread%16, key=thread/16*GROUPS, at=VALUES+(block/2*2+key/16)*TILE+block%2*8+key%16/8*16;
+        [[unroll]] for(uint g=0;g<GROUPS;g+=2) {
+            f16vec2 scale=f16vec2(scale_of(codes[2*g]),scale_of(codes[2*g+2])), offset=f16vec2(offset_of(codes[2*g]),offset_of(codes[2*g+2]));
+            uint low=(codes[2*g+1]&0xffffu)|(codes[2*g+3]<<16), high=(codes[2*g+1]>>16)|(codes[2*g+3]&0xffff0000u);
+            [[unroll]] for(uint n=0;n<4;n++) {
+                staged[at+n][(key%8+g)/2]=packFloat2x16(fma(pairs(low,n),scale,offset));
+                staged[at+4+n][(key%8+g)/2]=packFloat2x16(fma(pairs(high,n),scale,offset));
+            }
+        }
+    }
+}
+// Lane l holds row l%16 of an A operand.
+void load(out MAT(float16_t,gl_MatrixUseA) a,uint tile) {
+    uvec4 low=staged[tile+gl_SubgroupInvocationID%16], high=staged[tile+16+gl_SubgroupInvocationID%16];
+    [[unroll]] for(uint i=0;i<4;i++) {
+        f16vec2 first=unpackFloat2x16(low[i]), second=unpackFloat2x16(high[i]);
+        a[2*i]=first.x; a[2*i+1]=first.y; a[8+2*i]=second.x; a[8+2*i+1]=second.y;
+    }
+}
+
+void main() {
+    if(p.batch==0 || p.splits==0) return;
+    uint lane=gl_SubgroupInvocationID, split=gl_WorkGroupID.x;
+    uint span=p.batch<=8 ? 8u : 16u, pair=16u/span;
+    uint column=lane%16, token=column%span, half_row=lane/16;
+    uint head=(gl_WorkGroupID.z*WAVES+gl_SubgroupID)*pair+column/span;
+    uint row=min(token,p.batch-1), position=words[(p.ancestors!=0 ? p.depth : p.pos)+row];
+    last=words[p.pos+p.batch-1];
+    tree_base=words[p.pos];
+    tree_rows=p.ancestors!=0 ? words[p.ancestors+row] : 0;
+    uint size=((last+p.splits)/p.splits+KEYS-1)/KEYS*KEYS, begin=split*size, end=min(begin+size,last+1);
+    if(begin>=end) return;
+
+    MAT(float16_t,gl_MatrixUseB) query[8];
+    {
+        // Scores come out in powers of two, which exp2 takes as they are. K
+        // decodes in pairs four channels apart, so the operands hold the
+        // channels in that order.
+        const float scale=LOG2E*inversesqrt(float(DIM));
+        uint at=(p.q+(row*p.heads+head)*DIM)/4;
+        vec4 x[32];
+        [[unroll]] for(uint i=0;i<32;i++) x[i]=uintBitsToFloat(quads[at+i]);
+        [[unroll]] for(uint d=0;d<8;d++) [[unroll]] for(uint e=0;e<16;e++) {
+            uint channel=16*d+e/8*8+e%8/2+4*(e%2);
+            query[d][e]=float16_t(x[channel/4][channel%4]*scale);
+        }
+    }
+    uint codes[8];
+    prepare_fetch(gl_WorkGroupID.z*WAVES*pair/(p.heads/p.kvheads));
+    fetch(begin,codes);
+
+    // Check the element layout: accumulator element i of lane l is row
+    // 2i+l/16 and column l%16; B element e of lane l is row e, column l%16;
+    // A element e of lane l is row l%16, column e.
+    for(uint i=gl_LocalInvocationIndex;i<256;i+=32*WAVES) layout_probe[i]=float16_t(i);
+    barrier();
+    bool expected;
+    {
+        MAT(float16_t,gl_MatrixUseAccumulator) c;
+        MAT(float16_t,gl_MatrixUseB) b;
+        MAT(float16_t,gl_MatrixUseA) a;
+        coopMatLoad(c,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        bool ok=c.length()==8 && b.length()==16 && a.length()==16;
+        for(uint i=0;i<8 && ok;i++) ok=uint(c[i])==(2*i+half_row)*16+column;
+        for(uint e=0;e<16 && ok;e++) ok=uint(b[e])==e*16+column && uint(a[e])==column*16+e;
+        expected=subgroupAll(ok);
+    }
+
+    float top=-1.0/0.0, origin=0, total=0;   // of the scores so far: the largest, the origin in use, the weights' sum
+    bool unset=true;
+    [[unroll]] for(uint d=0;d<8;d++) sums[d]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+    for(uint chunk=begin;chunk<end;chunk+=KEYS) {
+        barrier();
+        stage(codes);
+        barrier();
+        // The next codes arrive during this chunk (before the barrier, it would wait for them).
+        fetch(chunk+KEYS,codes);
+        MAT(float,gl_MatrixUseAccumulator) s[2];
+        s[0]=s[1]=MAT(float,gl_MatrixUseAccumulator)(-origin);
+        // Two operands at a time, each step between branches that keep the compiler from joining them.
+        [[unroll]] for(uint d=0;d<8;d++) STEP {
+            MAT(float16_t,gl_MatrixUseA) a[2];
+            [[unroll]] for(uint t=0;t<2;t++) load(a[t],(t*8+d)*TILE);
+            [[unroll]] for(uint t=0;t<2;t++) s[t]=coopMatMulAdd(a[t],query[d],s[t]);
+        }
+        // Element i of tile t is key 16t+8half_row+i. Every row sees a chunk that ends by the first row.
+        if(!(chunk+KEYS-1<=tree_base && p.noncausal==0))
+            [[unroll]] for(uint i=0;i<16;i++) if(!visible(chunk+16*(i/8)+8*half_row+i%8,position)) s[i/8][i%8]=-1.0/0.0;
+        float f[16], added=0;
+        [[unroll]] for(uint i=0;i<16;i++) { f[i]=exp2(s[i/8][i%8]); added+=f[i]; }
+        if(subgroupAny(!(added<=LIMIT)) || unset) {
+            float largest=-1.0/0.0;
+            [[unroll]] for(uint i=0;i<16;i++) largest=max(largest,s[i/8][i%8]);
+            largest=max(largest,subgroupShuffleXor(largest,16));
+            top=max(top,largest+origin);
+            float shift=top==-1.0/0.0 ? 0.0 : top-origin, factor=exp2(-shift);
+            added=0;
+            [[unroll]] for(uint i=0;i<16;i++) { f[i]=exp2(s[i/8][i%8]-shift); added+=f[i]; }
+            [[unroll]] for(uint d=0;d<8;d++) sums[d]=sums[d]*factor;
+            total*=factor;
+            origin+=shift;
+            unset=subgroupAny(top==-1.0/0.0);
+        }
+        total+=added;
+        MAT(float16_t,gl_MatrixUseB) weights[2];
+        [[unroll]] for(uint t=0;t<2;t++) [[unroll]] for(uint j=0;j<4;j++) {
+            uint own=packFloat2x16(f16vec2(f[8*t+2*j],f[8*t+2*j+1])), other=subgroupShuffleXor(own,16);
+            f16vec2 low=unpackFloat2x16(half_row==0 ? own : other), high=unpackFloat2x16(half_row==0 ? other : own);
+            weights[t][2*j]=low.x; weights[t][2*j+1]=low.y; weights[t][8+2*j]=high.x; weights[t][8+2*j+1]=high.y;
+        }
+        [[unroll]] for(uint d=0;d<8;d++) STEP {
+            MAT(float16_t,gl_MatrixUseA) a[2];
+            [[unroll]] for(uint t=0;t<2;t++) load(a[t],VALUES+(2*d+t)*TILE);
+            [[unroll]] for(uint t=0;t<2;t++) sums[d]=coopMatMulAdd(a[t],weights[t],sums[d]);
+        }
+    }
+    total+=subgroupShuffleXor(total,16);
+    write_partial(token,head,split,top,total,expected);
+}

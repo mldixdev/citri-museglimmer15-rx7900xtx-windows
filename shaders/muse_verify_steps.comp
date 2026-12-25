@@ -134,17 +134,18 @@ void main() {
         }
     }
 
-    float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
+    // In the bits written: the driver's compiler takes a float for never NaN.
+    uint poison=expected ? 0 : 0x7fc00000u;
 #ifdef SWIGLU
     float scale=uintBitsToFloat(words[p.qx+groups*1152+row]), peak=0;
     [[unroll]] for(uint i=0;i<8;i++) {
-        float gate=acc[0][i]*scale+poison, up=acc[1][i]*scale;
+        float gate=acc[0][i]*scale, up=acc[1][i]*scale;
         float h=gate/(1.0+exp(-gate))*up;
         peak=max(peak,abs(h));
-        if(row<p.tokens) w[p.outvec+row*p.rows+gl_WorkGroupID.x*16+2*i+upper]=floatBitsToUint(h);
+        if(row<p.tokens) w[p.outvec+row*p.rows+gl_WorkGroupID.x*16+2*i+upper]=floatBitsToUint(h)|poison;
     }
     peak=max(peak,subgroupShuffleXor(peak,16));
-    if(upper==0 && row<p.tokens) atomicMax(w[p.stats+64*row+gl_WorkGroupID.x%64],floatBitsToUint(peak));
+    if(upper==0 && row<p.tokens) atomicMax(w[p.stats+64*row+gl_WorkGroupID.x%64],floatBitsToUint(peak)|poison);
 #else
     barrier();
     [[unroll]] for(uint m=0;m<TILES;m++) [[unroll]] for(uint i=0;i<8;i++) part[((wave*TILES+m)*16+row)*16+2*i+upper]=floatBitsToUint(acc[m][i]);
@@ -156,9 +157,9 @@ void main() {
         if(token>=p.tokens) return;
         float sum=0;
         [[unroll]] for(uint u=0;u<WAVES;u++) sum+=uintBitsToFloat(part[((u*TILES+upper)*16+token)*16+row]);
-        float v=sum*uintBitsToFloat(words[p.qx+groups*1152+token])+poison;
+        float v=sum*uintBitsToFloat(words[p.qx+groups*1152+token]);
         if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+token*p.rows+out_row]);
-        w[p.outvec+token*p.rows+out_row]=floatBitsToUint(v);
+        w[p.outvec+token*p.rows+out_row]=floatBitsToUint(v)|poison;
     }
 #endif
 }

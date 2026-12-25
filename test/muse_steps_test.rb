@@ -104,4 +104,15 @@ class MuseStepsTest < Minitest::Test
     at.(6, 4098)
     assert_equal 'unaligned activations', assert_raises(RuntimeError) { at.(5, 4098) }.message
   end
+
+  # The attention and norm kernels load more than one operand that way.
+  def test_the_vector_kernels_refuse_any_unaligned_operand
+    { 'muse_norm_scalar_amd' => 5, 'muse_window_attention_amd' => 4, 'muse_full_attention8_amd' => 4, 'muse_merge_attention16_amd' => 4 }.each do |kernel, operands|
+      graph = Glimmer.allocate
+      graph.instance_variable_set(:@prompt_kernels, { [kernel, [0, 0], nil] => 5 })
+      check = ->(words) { graph.send(:check_activations, [[5, words.fill(0, words.size...16).pack('L16'), 1, 1]]) }
+      check.([64]*operands)
+      operands.times { |i| assert_raises(RuntimeError, "#{kernel}, operand #{i}") { check.([64]*i + [66] + [64]*(operands-i-1)) } }
+    end
+  end
 end

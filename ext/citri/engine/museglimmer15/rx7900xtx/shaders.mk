@@ -16,7 +16,7 @@ build/iq-tables.bin: build/iq-tables
 
 # The kernels Muse Glimmer loads (see lib/citri/engine/museglimmer15/rx7900xtx).
 SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_attention_prompt muse_commit_path muse_features \
-    muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_norm muse_norm_scalar muse_norm_scalar_amd muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
+    muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_norm muse_norm_scalar muse_norm_scalar_amd muse_window_attention_amd muse_full_attention_amd muse_full_attention8_amd muse_merge_attention_amd muse_merge_attention16_amd muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
     muse_prompt_attention_full muse_prompt_attention_full_short muse_prompt_attention_short muse_rows1 muse_rows2 muse_rows4 muse_rows8 muse_rows2_amd muse_rows4_amd muse_rows8_amd muse_rows8_head muse_rows_swiglu1 muse_rows_swiglu2 muse_rows_swiglu4 muse_rows_swiglu8 muse_selector muse_verify_f16 muse_verify_int8 muse_verify_int8_amd muse_verify_int8_head \
     muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows8_head muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 \
     muse_verify_swiglu muse_verify_swiglu_amd prepare prepare_prompt prompt_attention qwen4_backbone_wmma qwen4_verify_partial \
@@ -88,6 +88,24 @@ build/muse_norm_scalar.spv: shaders/muse_norm_scalar.comp | build
 # muse_norm_scalar on AMD's Windows driver.
 build/muse_norm_scalar_amd.spv: shaders/muse_norm_blocks.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+# Attention in verification windows on AMD's Windows driver.
+build/muse_window_attention_amd.spv: shaders/muse_window_attention.comp shaders/muse_attention_partial.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+build/muse_full_attention_amd.spv: shaders/muse_full_attention.comp shaders/muse_attention_partial.glsl $(RELAX) | build
+	glslc --target-env=vulkan1.3 -O $< -o $@.strict
+	$(RUBY) $(RELAX) $@.strict $@
+
+build/muse_full_attention8_amd.spv: shaders/muse_full_attention.comp shaders/muse_attention_partial.glsl $(RELAX) | build
+	glslc --target-env=vulkan1.3 -DWAVES=8 -O $< -o $@.strict
+	$(RUBY) $(RELAX) $@.strict $@
+
+build/muse_merge_attention_amd.spv: shaders/muse_merge_attention.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+build/muse_merge_attention16_amd.spv: shaders/muse_merge_attention.comp | build
+	glslc --target-env=vulkan1.3 -DBATCH=16 -O $< -o $@
 
 build/muse_prompt_attention.spv: shaders/muse_prompt_attention.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@

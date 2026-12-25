@@ -195,7 +195,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @words = (@words + 15) & ~15 unless @owner || @weights.key?(@layer ? "blk.#{@layer}.#{name}" : name)
       super
     end
-    WAVE32 = (%w[muse_rows2_amd muse_rows4_amd muse_rows8_amd muse_verify_int8_amd muse_verify_swiglu_amd muse_verify_int8_head muse_norm_scalar_amd muse_rows8_head muse_verify_rows8_head tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
+    WAVE32 = (%w[muse_rows2_amd muse_rows4_amd muse_rows8_amd muse_verify_int8_amd muse_verify_swiglu_amd muse_verify_int8_head muse_norm_scalar_amd muse_window_attention_amd muse_full_attention_amd muse_full_attention8_amd muse_merge_attention_amd muse_merge_attention16_amd muse_rows8_head muse_verify_rows8_head tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_int8_64_amd muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_swiglu_64_amd muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -435,11 +435,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def pack_fields(qx, width) = @packed.key?(qx) ? [qx, @packed[qx], width] : []
 
-    # The kernels arranged for AMD's Windows driver load the activations (the
-    # second parameter) in vectors of four words.
+    # The kernels arranged for AMD's Windows driver load these parameters'
+    # vectors four words at a time: the projections their activations (the
+    # second one).
+    VECTORS = { /\Amuse_norm_scalar_amd/ => 0..4, /\Amuse_(window|full)_attention8?_amd/ => 0..3, /\Amuse_merge_attention(16)?_amd/ => 0..3,
+                /_amd\z|\Amuse_verify_int8_head\z/ => 1..1 }.freeze
     def check_activations(dispatches)
       dispatches.each do |kernel, params, *|
-        raise 'unaligned activations' if @prompt_kernels.key(kernel)&.first&.match?(/_amd\z|\Amuse_verify_int8_head\z/) && (params.unpack1('L', offset: 4) % 4).nonzero?
+        name = @prompt_kernels.key(kernel)&.first or next
+        _, vectors = VECTORS.find { |pattern, _| name.match?(pattern) }
+        raise 'unaligned activations' if vectors && params.unpack('L16')[vectors].any? { |word| (word % 4).nonzero? }
       end
     end
 
@@ -524,10 +529,76 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       matrix_prompt_attention? ? FULL_SPLIT : PROMPT_TILE
     end
     def prompt_tiles(args)
+      return joined_splits(args) if @joined&.key?(args.object_id)
       return FULL_SPLITS if written_splits?(args)
       ((args[10].zero? ? @capacity : args[10]) + prompt_split(args) - 1) / prompt_split(args)
     end
-    def prompt_partial_stride(args) = args[6] * args[7] * prompt_tiles(args) * (args[5] + 2)
+    def prompt_partial_stride(args)
+      splits = prompt_tiles(args)
+      # muse_attention_partial.glsl: FP16 means, then logarithms in groups of four.
+      return args[6] * args[7] * (splits * args[5]/2 + (splits + 3)/4*4) if @joined&.key?(args.object_id)
+      args[6] * args[7] * splits * (args[5] + 2)
+    end
+
+    # Sixteen-position tiles in each split of muse_window_attention.
+    WINDOW_TILES = 6
+    # A window of W positions touches (W + 29)/16 + 1 tiles from sixteen rows.
+    def joined_splits(args)
+      args[10].zero? ? SHORT_FULL_SPLITS : ((args[11] + 29)/16 + WINDOW_TILES)/WINDOW_TILES
+    end
+
+    # Verification windows on AMD's Windows driver: attention kernels of
+    # their own, and one more that merges the splits, applies the gate and
+    # quantizes the output projection's input, in place of op 13 and the norm
+    # unit after it. The merge op takes the unit's Q8 output as operands 14
+    # and 15, which placement then sees from there on.
+    def join_attention(ops)
+      @joined = {}
+      return ops unless @batch.between?(2, 16) && MuseGlimmer.steps? && prompt_attention_waves == 8 && !noncausal?
+      result = []
+      rest = ops.dup
+      until rest.empty?
+        op, merge, unit = rest
+        qx, packed = joined_input(op, merge, unit)
+        if qx
+          @joined[op[2].object_id] = true
+          operands = merge[2].dup.fill(0, merge[2].size...16)
+          operands[14, 2] = qx, packed
+          result << op << [merge[0], merge[1], operands, *merge.drop(3)]
+          rest.shift(3)
+        else
+          result << rest.shift
+        end
+      end
+      @joined.empty? ? ops : result
+    end
+
+    # The Q8 input and its token count if these are attention, its merge and
+    # a norm unit that only quantizes the merged vector.
+    def joined_input(op, merge, unit)
+      return unless op[0] == 1 && merge && merge[0].is_a?(Integer) && merge[0].zero? && merge[2][0] == 13 && unit && unit[0] == :direct
+      dim, kvheads, repeat, _, _, ring, = op[2].drop(5)
+      # What the kernels are written for: 32 heads over two K/V heads, and rings of whole tiles.
+      return unless [dim, kvheads, repeat] == [128, 2, 16] && (ring % 16).zero? && joined_splits(op[2]) <= 64
+      branch, _, vector, sum, weight, qx, _, eps, width = unit = unit[2][1].unpack('L16')
+      packed = unit[13]
+      [qx, packed] if [branch, sum, weight, eps].all?(&:zero?) && vector == merge[2][3] && width == 32*dim && packed.positive?
+    end
+
+    def schedule_joined_attention(args, merge, partial)
+      q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
+      heads, splits = kvheads*repeat, prompt_tiles(args)
+      # A wave takes one query head of sixteen rows or two of up to eight.
+      pair = @batch <= 8 ? 2 : 1
+      attention, join, groups =
+        if ring.zero? then [pair == 2 ? 'muse_full_attention8_amd' : 'muse_full_attention_amd', 'muse_merge_attention16_amd', kvheads]
+        else ['muse_window_attention_amd', 'muse_merge_attention_amd', heads/pair]
+        end
+      params = [q, k, v, partial, pos, heads, kvheads, splits, ring, window, @batch, 0, *tree_inputs]
+      @prompt_dispatches << [prompt_kernel(attention, [0, 0]), params.fill(0, params.size...16).pack('L16'), [splits, groups], 1]
+      params = [partial, merge[2], 0, merge[14], merge[15], pos, @batch, heads, splits, ring.zero? ? 0 : WINDOW_TILES, ring, window]
+      @prompt_dispatches << [prompt_kernel(join, [0, 0]), params.fill(0, params.size...16).pack('L16'), 1, @batch]
+    end
 
     # The prompt rows whose attention partials one buffer holds at a time.
     def prompt_partial_slots(stride)
@@ -584,6 +655,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       tiles = prompt_tiles(args)
       stride = prompt_partial_stride(args)
       partial = @prompt_partials.fetch([stride, prompt_partial_slots(stride)])
+      return schedule_joined_attention(args, merge, partial) if @joined&.key?(args.object_id)
       slots = @partial_slots.fetch(partial)
       if matrix_prompt_attention?
         q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
@@ -731,7 +803,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # with Mesa 25.2 and 26.2 on an RX 7900 XTX).
     def prompt_operations
       return super unless @batch.between?(2, 16) || @batch >= 64
-      fuse_norm_units(super, rows: @batch)
+      join_attention(fuse_norm_units(super, rows: @batch))
     end
 
     def extra_placement_schedules
