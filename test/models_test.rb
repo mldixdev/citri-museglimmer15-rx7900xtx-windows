@@ -25,6 +25,15 @@ class ModelsTest < Minitest::Test
     ], fetched('meta:int4')
   end
 
+  def test_only_the_pinned_model_can_be_missing
+    Citri::HFCache.stub(:cached, nil) do
+      assert Models.missing?('meta:int4')
+      refute Models.missing?('unsloth:UD-Q3_K_XL')
+      refute Models.missing?('D:/models/mine.gguf')
+    end
+    Citri::HFCache.stub(:cached, '/cache/model.gguf') { refute Models.missing?('meta:int4') }
+  end
+
   def test_the_other_models_follow_their_repository
     assert_equal [{}, {}, {}], fetched('unsloth:UD-Q3_K_XL').map { |_, _, pin| pin.compact }
   end

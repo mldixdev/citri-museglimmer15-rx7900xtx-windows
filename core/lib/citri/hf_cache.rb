@@ -38,9 +38,7 @@ module Citri
     # With a commit and the file's size and SHA-256 there, nothing but the
     # file itself is asked for.
     def fetch(repo, path, commit: nil, size: nil, sha256: nil)
-      raise ArgumentError, "invalid repository: #{repo}" unless repo.match?(%r{\A[\w.-]+/[\w.-]+\z})
-      raise ArgumentError, "invalid path: #{path}" if path.split('/').any? { |p| ['', '.', '..'].include?(p) }
-      dir = File.join(root, "models--#{repo.sub('/', '--')}")
+      dir = directory(repo, path)
       commit ||= self.commit(repo, dir)
       final = File.join(dir, 'snapshots', commit, path)
       return final if whole?(final, size)
@@ -58,6 +56,18 @@ module Citri
         end
       end
       final
+    end
+
+    # Its local path if it is there, without asking the Hub.
+    def cached(repo, path, commit:, size: nil)
+      final = File.join(directory(repo, path), 'snapshots', commit, path)
+      final if whole?(final, size)
+    end
+
+    def directory(repo, path)
+      raise ArgumentError, "invalid repository: #{repo}" unless repo.match?(%r{\A[\w.-]+/[\w.-]+\z})
+      raise ArgumentError, "invalid path: #{path}" if path.split('/').any? { |p| ['', '.', '..'].include?(p) }
+      File.join(root, "models--#{repo.sub('/', '--')}")
     end
 
     def whole?(file, size) = File.exist?(file) && (!size || File.size(file) == size)

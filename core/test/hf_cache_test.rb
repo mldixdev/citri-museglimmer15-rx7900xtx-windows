@@ -124,6 +124,15 @@ class HFCacheTest < Minitest::Test
     assert_equal 1, @requests.size
   end
 
+  def test_cached_asks_nobody
+    look = -> { Citri::HFCache.cached('o/r', 'sub/w.gguf', commit: PIN, size: DATA.bytesize) }
+    assert_nil look.call
+    path = fetch_pinned
+    assert_equal path, look.call
+    assert_nil Citri::HFCache.cached('o/r', 'sub/w.gguf', commit: PIN, size: 1)
+    assert_equal 1, @requests.size
+  end
+
   def test_a_pinned_file_that_another_commit_brought_is_not_downloaded
     fetch
     assert_equal DATA, File.binread(fetch_pinned)

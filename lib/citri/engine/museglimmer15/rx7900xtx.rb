@@ -39,6 +39,27 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
   attr_reader :model_id, :context_size, :default_seed, :max_output_tokens
 
+  CARD = 'This engine needs a Radeon RX 7900 XTX.'.freeze
+  # What the default model and its drafter take at the default context, when
+  # they share what they can (see MusePromptCache.plan).
+  LEAST_MEMORY = 16.4 * 2**30
+
+  # Whether the card can run the model, before 19 GB are downloaded for it.
+  def self.check_gpu(index, model)
+    begin
+      Compute.driver(index)
+    rescue ArgumentError => e
+      raise ArgumentError, "#{e.message.chomp('.')}. #{CARD}"
+    rescue RuntimeError => e
+      raise ArgumentError, "#{e.message}: install the driver, AMD Software: Adrenalin Edition. #{CARD}"
+    end
+    return unless Models.missing?(model)
+    free = Compute.vram_available(index)
+    return if free >= LEAST_MEMORY
+    raise ArgumentError, format('%.1f GiB of GPU memory are free, and the model needs %.1f: close the other programs that use the card. %s',
+                                free.fdiv(2**30), LEAST_MEMORY.fdiv(2**30), CARD)
+  end
+
   # Options arrive as strings from the command line; Ruby callers may pass
   # numbers and symbols.
   # share_drafter: true makes the drafter share GPU memory with prefill even
@@ -56,9 +77,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     raise ArgumentError, 'tolerant-tool-calls must be enabled or disabled' unless [true, false].include?(tolerant_tool_calls)
     @tolerant_tool_calls = tolerant_tool_calls
     raise ArgumentError, 'recode must be enabled or disabled' unless [nil, true, false].include?(recode)
-    model, draft, mmproj, recode = Models.resolve(model, draft, vision, mmproj, recode)
     gpu_index = integer('gpu', gpu) if gpu
     raise ArgumentError, 'GPU index must be nonnegative' if gpu_index&.negative?
+    self.class.check_gpu(gpu_index, model)
+    model, draft, mmproj, recode = Models.resolve(model, draft, vision, mmproj, recode)
     raise ArgumentError, 'draft file not found' if draft && !File.file?(draft)
     raise ArgumentError, 'mmproj file not found' if mmproj && !File.file?(mmproj)
     unless MuseSampling::EFFORTS.include?(reasoning)

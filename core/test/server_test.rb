@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require 'socket'
 require 'timeout'
 require 'tmpdir'
@@ -19,6 +20,25 @@ class ServerTest < Minitest::Test
     end
   ensure
     busy&.close
+  end
+
+  def test_open_shows_the_chat_when_the_server_answers
+    opened = []
+    port = TCPServer.open('127.0.0.1', 0) { |probe| probe.addr[1] }
+    browser = lambda do |url|
+      opened << url
+      TCPSocket.new('127.0.0.1', port).close # refused unless the server listens
+      Thread.new { sleep 0.2; Rackup::Handler::WEBrick.shutdown }
+    end
+    Dir.mktmpdir do |ui|
+      File.write(File.join(ui, 'index.html'), 'ui')
+      Citri::Server.stub_const_ui(ui) do
+        Citri::Server.stub(:show, browser) do
+          capture_io { Timeout.timeout(10) { Citri::Server.run(Object.new, host: '127.0.0.1', port: port, open: true) } }
+        end
+      end
+    end
+    assert_equal ["http://127.0.0.1:#{port}/"], opened
   end
 end
 

@@ -51,6 +51,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       [target, draft || nil, vision == false ? nil : mmproj, recode.nil? ? preset[:recode] : recode]
     end
 
+    # Whether the default model is still to be downloaded.
+    def missing?(model)
+      preset = PRESETS[model]
+      return false unless preset && preset[:repo] == META
+      file = preset[:model]
+      !Citri::HFCache.cached(META, file, commit: META_COMMIT, size: META_FILES.fetch(file)[:size])
+    end
+
     def fetch(preset, part)
       pin = preset[:repo] == META ? {commit: META_COMMIT, **META_FILES.fetch(preset[part])} : {}
       Citri::HFCache.fetch(preset[:repo], preset[part], **pin)
