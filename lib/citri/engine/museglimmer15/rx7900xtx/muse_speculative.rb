@@ -168,7 +168,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
         tree = nil
         copy&.push(anchor)
-        copied = copy.propose(fits-1) if copy && fits
+        copied = copy && fits ? copy.propose(fits-1) : nil
         if copied
           # The drafter still needs the last round's features.
           d.flush_injection

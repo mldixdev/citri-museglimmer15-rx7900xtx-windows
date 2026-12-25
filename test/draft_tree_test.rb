@@ -32,10 +32,11 @@ class DraftTreeTest < Minitest::Test
   # Rows as the GPU returns them: each one's history is its path in the tree.
   class Target
     attr_reader :tokens, :rounds, :branched, :widths
-    def initialize(prompt) = (@tokens, @rounds, @branched, @widths = prompt.dup, 0, 0, Hash.new(0))
+    def initialize(prompt, capacity) = (@tokens, @capacity, @rounds, @branched, @widths = prompt.dup, capacity, 0, 0, Hash.new(0))
     def position = @tokens.size
 
     def verify(ids, parents = nil)
+      raise 'rows past the context write over other memory' if @tokens.size+ids.size > @capacity
       @ids = ids
       @widths[ids.size] += 1
       paths = []
@@ -54,8 +55,9 @@ class DraftTreeTest < Minitest::Test
   # A noisy copy of the target's own scores along the lattice's transitions:
   # depth i knows the anchor and one predecessor.
   class Drafter
-    attr_reader :rests
-    def initialize(target, noise) = (@target, @noise, @random, @rests = target, noise, Random.new(3), 0)
+    attr_reader :rests, :flushes
+    def initialize(target, noise) = (@target, @noise, @random, @rests, @flushes = target, noise, Random.new(3), 0, 0)
+    def flush_injection = @flushes += 1
 
     def inject_path(position, path)
       raise 'features of the wrong rows' unless position+path.size == @target.position
@@ -89,6 +91,26 @@ class DraftTreeTest < Minitest::Test
     end
   end
 
+  # Copies for some rounds: the target's own likeliest tokens, one of them changed.
+  class Copies
+    attr_reader :drafts
+    def initialize(tokens) = (@tokens, @random, @drafts = tokens.dup, Random.new(5), 0)
+    def push(id) = @tokens << id
+
+    def propose(count)
+      return if @random.rand < 0.3
+      @drafts += 1
+      history = @tokens.dup
+      count.times do
+        scores = DraftTreeTest.logits(history)
+        history << scores.index(scores.max)
+      end
+      ids = history.last(count)
+      ids[@random.rand(count)] = @random.rand(VOCAB)
+      ids
+    end
+  end
+
   # A lattice whose level d has the candidates 100d...100d+15 with random
   # scores (or those the block gives), and which counts requests of its rest.
   class Lattice
@@ -105,14 +127,14 @@ class DraftTreeTest < Minitest::Test
 
   def sampling(temperature) = M::Sampling.new(temperature: temperature, top_p: 0.95, top_k: 20)
 
-  def decode(temperature, count, seed: 1, noise: 1.5, capacity: 10_000, width: 16)
+  def decode(temperature, count, seed: 1, noise: 1.5, capacity: 10_000, width: 16, copy: nil)
     prompt = [3, 5, 8]
-    target = Target.new(prompt)
+    target = Target.new(prompt, capacity)
     drafter = Drafter.new(target, noise)
     out = []
     s, rng = sampling(temperature), Random.new(seed)
     anchor = s.sample(DraftTreeTest.row(prompt), rng)
-    M::MuseDFlash.decode(target, drafter, nil, anchor, count, capacity, width, s, rng, Random.new(9), D::MIN_SURVIVAL) { |id| out << id }
+    M::MuseDFlash.decode(target, drafter, nil, anchor, count, capacity, width, s, rng, Random.new(9), D::MIN_SURVIVAL, copy: copy) { |id| out << id }
     [out, target, drafter]
   end
 
@@ -158,9 +180,41 @@ class DraftTreeTest < Minitest::Test
   # end, where smaller ones and single rows go on.
   def test_the_last_rounds_fit_the_context
     capacity = 90
-    out, target, = decode(0.0, 200, capacity: capacity)
-    assert_equal greedy(out.size), out
+    out, target, = decode(0.0, capacity-3, capacity: capacity)
+    assert_equal greedy(capacity-3), out
     assert_equal [16, 8, 1], target.widths.keys
+  end
+
+  # Copies too, whichever round before the end had one.
+  def test_copied_rounds_fit_the_context
+    (80..96).each do |capacity|
+      copies = Copies.new([3, 5, 8])
+      out, target, = decode(0.0, capacity-3, capacity: capacity, copy: copies)
+      assert_equal greedy(capacity-3), out
+      assert_equal capacity-1, target.position
+      assert_operator copies.drafts, :>, 2
+    end
+  end
+
+  def test_copied_drafts_do_not_change_the_output
+    [0.0, 1.0].each do |temperature|
+      8.times do |seed|
+        copies = Copies.new([3, 5, 8])
+        out, target, drafter = decode(temperature, 300, seed: seed, copy: copies)
+        assert_equal decode(temperature, 300, seed: seed).first, out
+        assert_equal [3, 5, 8, *out[0...-1]], target.tokens
+        assert_operator copies.drafts, :>, 30
+        assert_equal copies.drafts, drafter.flushes
+      end
+    end
+  end
+
+  # The device does not check where rows write.
+  def test_a_run_past_the_context_is_refused
+    verifier = M::MuseVerifier.allocate
+    verifier.instance_variable_set(:@capacity, 100)
+    verifier.instance_variable_set(:@position, 90)
+    assert_raises(RangeError) { verifier.verify([1]*11) }
   end
 
   # The target keeps the answer and nothing after it, so that the next turn's

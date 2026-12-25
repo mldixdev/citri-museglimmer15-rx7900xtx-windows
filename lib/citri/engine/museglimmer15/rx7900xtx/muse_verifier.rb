@@ -447,6 +447,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def forward(ids, mode, head, pad: ids.size, parents: nil)
+      # Their K/V would go over whatever follows the cache in device memory.
+      raise RangeError, 'rows past the context' if @position+ids.size > @capacity
       graph, _, arena = @active.first
       images = ids if ids.any?(&:negative?)
       ids = plain(ids) if images
