@@ -109,7 +109,7 @@ module Citri
         complete_stdin(engine)
       end
     rescue LoadError => e
-      abort "citri: cannot load engine #{launcher[:engine]} (#{e.message}); install its gem or add its lib with -I"
+      abort "citri: cannot load engine #{launcher[:engine]} (#{e.message.strip})#{load_hint(e)}"
     # What the machine refuses. A bug keeps its backtrace.
     rescue ArgumentError, RuntimeError, IOError, SystemCallError => e
       abort "citri: #{e.message}"
@@ -117,6 +117,16 @@ module Citri
       exit 130
     ensure
       engine&.close
+    end
+
+    # What to do when the engine is not there, or Windows (which gives a
+    # number) does not load its extension.
+    def load_hint(error)
+      return '; install its gem or add its lib with -I' if error.path.to_s.start_with?('citri/engine/')
+      case error.message.to_i
+      when 126 then '. It needs vulkan-1.dll, which comes with the graphics driver'
+      when 4551 then ". Windows' Smart App Control blocks it, because it is not signed"
+      end
     end
 
     def complete_stdin(engine)

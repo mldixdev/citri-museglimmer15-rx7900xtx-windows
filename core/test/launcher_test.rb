@@ -1,6 +1,10 @@
+require 'fileutils'
 require 'minitest/autorun'
 require 'minitest/mock'
+require 'open3'
+require 'rbconfig'
 require 'socket'
+require 'tmpdir'
 require_relative '../lib/citri/launcher'
 
 # What the citri command says when it cannot start.
@@ -47,8 +51,45 @@ class LauncherTest < Minitest::Test
     end
   end
 
+  def load_error(message, path) = LoadError.new(message).tap { |e| e.instance_variable_set(:@path, path); e.define_singleton_method(:path) { path } }
+
+  # An engine that is not installed, and one whose extension does not load.
+  def test_an_engine_that_cannot_be_loaded
+    [['cannot load such file -- citri/engine/fake', 'citri/engine/fake', /add its lib with -I/],
+     ['126: The module was not found - D:/x/engine.so', 'D:/x/engine.so', /vulkan-1\.dll/],
+     ['4551: A policy blocked this file - D:/x/engine.so', 'D:/x/engine.so', /Smart App Control/]].each do |message, path, hint|
+      _, error = capture_io do
+        Citri::Launcher.stub(:load_engine, ->(*) { raise load_error(message, path) }) { Citri::Launcher.main(%w[-e Fake]) }
+      rescue SystemExit
+        nil
+      end
+      assert_includes error, message
+      assert_match(hint, error)
+      assert_equal 1, error.lines.size
+    end
+  end
+
   def test_a_bug_keeps_its_backtrace
     assert_raises(NoMethodError) { run_citri(problem: NoMethodError.new('a bug')) }
+  end
+
+  # On Windows, Ruby gives the command line in the console's code page.
+  def test_folders_and_files_with_any_name
+    Dir.mktmpdir do |tmp|
+      dir = File.join(tmp, "Jos\u00e9 & co")
+      FileUtils.mkdir_p("#{dir}/lib/citri/engine")
+      FileUtils.cp_r(%w[bin lib].map { |name| File.expand_path("../#{name}", __dir__) }, "#{dir}/")
+      File.write("#{dir}/lib/citri/engine/echo.rb", <<~RUBY)
+        module Citri::Engine
+          class Echo
+            def initialize(model:) = raise("\#{model.encoding} \#{File.read(model)}")
+          end
+        end
+      RUBY
+      File.write("#{dir}/model \u00f1.gguf", 'found')
+      output, = Open3.capture2e(RbConfig.ruby, "#{dir}/bin/citri", '-I', "#{dir}/lib", '-e', 'Echo', '--model', "#{dir}/model \u00f1.gguf")
+      assert_equal "citri: UTF-8 found\n", output
+    end
   end
 
   def test_open_is_an_option_of_the_launcher

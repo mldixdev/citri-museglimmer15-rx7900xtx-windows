@@ -1,5 +1,7 @@
 #!/usr/bin/env ruby
-$LOAD_PATH.unshift(File.expand_path('../lib', __dir__))
+# Not from __dir__, which loses accented letters on Windows: there __FILE__ is
+# in the console's code page.
+$LOAD_PATH.unshift(File.expand_path(File.join(File.dirname(__FILE__), '../lib')))
 require 'citri/launcher'
 
 Citri::Launcher.main(ARGV)
