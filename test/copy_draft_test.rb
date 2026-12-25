@@ -90,6 +90,42 @@ class CopyDraftTest < Minitest::Test
     assert_equal [7, 7], copy([-1] + [7]*(KEY + 1)).propose(2)
   end
 
+  # An answer that repeats a file, asked again: the file is still there to copy.
+  def test_an_answer_that_is_gone_does_not_hide_what_it_copied
+    file = (100..160).to_a
+    prompt = [1, 2, *file, 3, 4]
+    draft = copy(prompt)
+    2.times do
+      file.first(KEY).each { |id| draft.push(id) }
+      assert_equal file[KEY, 15], draft.propose(15)
+      file.drop(KEY).each { |id| draft.push(id) }
+      assert_equal prompt.size, prompt.size + draft.follow(prompt)
+    end
+  end
+
+  # Whatever it followed before, it proposes what a new one would.
+  def test_proposes_as_one_that_only_saw_these_tokens
+    random = Random.new(3)
+    draft = Copy.new
+    text = []
+    proposed = 0
+    400.times do
+      case random.rand(4)
+      when 0 then text = text.first(random.rand(text.size + 1))
+      when 1 then text = Array.new(random.rand(60)) { random.rand(3) }
+      end
+      # Few different tokens, and pieces of the text again: many repeats.
+      text += Array.new(random.rand(12)) { random.rand(3) } + text[random.rand(text.size + 1), 20].to_a
+      cut = random.rand(text.size + 1)
+      draft.follow(text.first(cut))
+      text.drop(cut).each { |id| draft.push(id) }
+      ids = copy(text).propose(15)
+      proposed += 1 if ids
+      ids ? assert_equal(ids, draft.propose(15)) : assert_nil(draft.propose(15))
+    end
+    assert_operator proposed, :>, 200
+  end
+
   # A server follows one conversation after another for days.
   def test_forgets_the_conversations_before
     draft = Copy.new
@@ -98,7 +134,7 @@ class CopyDraftTest < Minitest::Test
       text = (0...1000).map { |i| 10_000*n + i }
       draft.follow([1, 2, 3, *text])
     end
-    assert_operator draft.instance_variable_get(:@follows).size, :<=, 3*(1003 + Copy::BLOCK)
+    assert_operator draft.instance_variable_get(:@follows).size, :<=, 1003
     draft.follow([1, 2, 3, *text, 7, *text.first(KEY)])
     assert_equal text[KEY, 5], draft.propose(5)
   end
