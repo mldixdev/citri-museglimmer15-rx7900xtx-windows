@@ -7,7 +7,7 @@ module Citri
   # Serves an engine over HTTP, with the llama.cpp chat UI at /.
   module Server
     ROOT = File.expand_path('../..', __dir__)
-    UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citri-ui/dist].map { |p| File.join(ROOT, p) }.freeze
+    UI_DIRS = %w[../deps/llama.cpp/ui/apps/chat/dist build/citri-ui/dist].map { |p| File.join(ROOT, p) }.freeze
     MIME_TYPES = {'.webmanifest' => 'application/manifest+json', '.mjs' => 'application/javascript', '.wasm' => 'application/wasm'}.freeze
 
     def self.ui_dir

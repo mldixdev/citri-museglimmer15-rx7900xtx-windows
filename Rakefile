@@ -70,29 +70,7 @@ task reference: :submodule do
   sh(*cxx, 'diagnostics/bench-matvec.cpp', '-o', 'build/bench-matvec', *libs, '-lggml-vulkan', '-lggml-base')
 end
 
-desc 'Run the Ruby tests, with the citri core checked out next to this repository or else the installed gem'
+desc 'Run the Ruby tests of the engine and of the core'
 task test: :native do
-  core = File.expand_path('../citri/lib', __dir__)
-  if File.directory?(core)
-    ENV['RUBYLIB'] = [core, ENV['RUBYLIB']].compact.join(File::PATH_SEPARATOR)
-  else
-    # Fail here if no installed core is recent enough (as the gemspec requires).
-    gem 'citri', '~> 0.1', '>= 0.1.4'
-  end
-  Dir['test/*_test.rb'].sort.each { |file| ruby file }
-end
-
-ENGINE_EXT = 'ext/citri/engine/museglimmer15/rx7900xtx'
-
-desc 'Build the gem; it pins the committed submodule commits, which gem install fetches'
-task :gem do
-  pins = `git config -f .gitmodules --get-regexp '^submodule\\..*\\.path$'`.lines.map do |line|
-    key, path = line.split
-    url = `git config -f .gitmodules #{key.delete_suffix('.path')}.url`.strip
-    commit = `git rev-parse HEAD:#{path}`.strip
-    abort "No commit pinned for #{path}" unless commit.match?(/\A\h{40}\z/)
-    "#{path} #{url} #{commit}\n"
-  end
-  File.write("#{ENGINE_EXT}/submodules.pin", pins.join)
-  sh 'gem', 'build', 'citri-museglimmer15-rx7900xtx.gemspec'
+  Dir['{test,core/test}/*_test.rb'].sort.each { |file| ruby file }
 end

@@ -1,3 +1,0 @@
-[submodule "llama.cpp"]
-	path = deps/llama.cpp
-	url = https://github.com/kazuho/llama.cpp.git

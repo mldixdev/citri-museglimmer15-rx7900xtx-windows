@@ -62,15 +62,13 @@ abort '--runs is for ordinary and dflash' if mode == 'llama' && runs > 1
 abort '--expect compares one run' if options[:expect] && runs > 1
 limit = options.fetch(:limit, 256)
 
-# The citri core is the installed gem, or the one on RUBYLIB.
 $LOAD_PATH.unshift(File.join(root, 'lib'))
 begin
   require 'citri/engine/museglimmer15/rx7900xtx'
   require 'citri/local_client'
 rescue LoadError => e
-  abort "#{e.message} (gem install citri, or set RUBYLIB to the lib directory of a checkout of the citri core)"
+  abort "#{e.message} (build with rake first)"
 end
-abort 'citri 0.1.4 or later is required' unless Citri::OpenAI::Timings.method_defined?(:record_drafts)
 Muse = Citri::Engine::MuseGlimmer15::RX7900XTX
 options[:model] ||= Muse::Models.resolve(Muse::Models::DEFAULT, false, false, nil).first
 draft = options.fetch(:draft, File.join(File.dirname(options[:model]), "dflash-#{File.basename(options[:model])}")) if mode == 'dflash'
