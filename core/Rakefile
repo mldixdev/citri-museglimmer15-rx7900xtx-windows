@@ -1,7 +1,7 @@
 # The engine's submodule, one directory up.
 LLAMA_SRC = '../deps/llama.cpp'
 
-desc 'Prepare the bundled llama.cpp chat UI for citri --listen'
+desc 'Build the llama.cpp chat UI for citri --listen from its source, with Node.js'
 task :chat_ui do
   abort 'Initialize llama.cpp with git submodule update --init' unless File.file?("#{LLAMA_SRC}/CMakeLists.txt")
   src = File.expand_path(LLAMA_SRC)
@@ -9,12 +9,12 @@ task :chat_ui do
   mkdir_p dest
   Dir.chdir(src) do
     sh 'cmake', "-DLLAMA_SOURCE_DIR=#{src}", "-DUI_SOURCE_DIR=#{src}/ui/apps/chat",
-       "-DUI_BINARY_DIR=#{dest}", '-DHF_BUCKET=ggml-org/llama-ui', '-DHF_ENABLED=ON',
+       "-DUI_BINARY_DIR=#{dest}", '-DBUILD_UI=ON', '-DHF_ENABLED=OFF',
        '-P', "#{src}/scripts/ui-assets.cmake"
   end
-  abort 'Chat UI unavailable. Build ui/apps/chat/dist in ../deps/llama.cpp or retry rake chat_ui.' unless
+  abort 'Chat UI unavailable: see above, and packaging/toolchain.txt for the Node.js that builds it.' unless
     [dest, "#{src}/ui/apps/chat"].any? { |dir| File.file?("#{dir}/dist/index.html") }
-  # The gem ships the built UI with its license, but no llama.cpp source.
+  # The package ships the built UI with its license, but no llama.cpp source.
   cp "#{src}/ui/apps/chat/LICENSE", "#{dest}/LICENSE"
 end
 

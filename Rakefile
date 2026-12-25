@@ -70,7 +70,10 @@ task reference: :submodule do
   sh(*cxx, 'diagnostics/bench-matvec.cpp', '-o', 'build/bench-matvec', *libs, '-lggml-vulkan', '-lggml-base')
 end
 
-desc 'Run the Ruby tests of the engine and of the core'
-task test: :native do
+# With the extension that is there.
+task :run_tests do
   Dir['{test,core/test}/*_test.rb'].sort.each { |file| ruby file }
 end
+
+desc 'Run the Ruby tests of the engine and of the core'
+task test: [:native, :run_tests]
