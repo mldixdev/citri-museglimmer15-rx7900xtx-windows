@@ -50,7 +50,10 @@ void main() {
         float inverse=inversesqrt(reduce(0,used ? squares : 0.0,0).x/float(p.width)+uintBitsToFloat(p.post_eps));
         [[unroll]] for(uint k=0;k<8;k++) x[k]+=b[k]*post[k]*inverse;
     }
-    if(p.sum!=0 && used) [[unroll]] for(uint k=0;k<8;k++) vectors[sum+k]=x[k];
+    // Without wave32 the reductions miss half of the row: write NaNs, as bits
+    // (the driver's compiler takes a float result for never NaN).
+    uint poison=gl_SubgroupSize==32 ? 0 : 0x7fc00000u;
+    if(p.sum!=0 && used) [[unroll]] for(uint k=0;k<8;k++) quads[sum+k]=floatBitsToUint(x[k])|poison;
     if(p.qx==0) return;
     float squares=0, peak=0;
     [[unroll]] for(uint k=0;k<8;k++) {
@@ -60,10 +63,8 @@ void main() {
         peak=max(max(peak,y.x),max(y.y,max(y.z,y.w)));
     }
     vec2 stats=reduce(8,used ? squares : 0.0,used ? peak : 0.0);
-    // Without wave32 the reductions would miss waves: poison the output.
-    float poison=gl_SubgroupSize==32 ? 0.0 : uintBitsToFloat(0x7fc00000u);
     float inverse=p.eps!=0 ? inversesqrt(stats.x/float(p.width)+uintBitsToFloat(p.eps)) : 1.0;
-    float scale=half_rtne(max(inverse*stats.y/127.0,1.0/16777216.0))+poison, factor=inverse/scale;
+    float scale=half_rtne(max(inverse*stats.y/127.0,1.0/16777216.0)), factor=inverse/scale;
     if(!used) return;
     int total=0;
     uvec4 codes[2];
@@ -76,10 +77,10 @@ void main() {
         uint group=p.qx+(lane/8)*72*p.packed;
         [[unroll]] for(uint k=0;k<2;k++) quads[group/4+((lane%8)*2+k)*p.packed+token]=codes[k];
         w[group+64*p.packed+8*token+lane%8]=uint(total);
-        if(lane==0) w[p.qx+(p.width/256)*72*p.packed+token]=floatBitsToUint(scale);
+        if(lane==0) w[p.qx+(p.width/256)*72*p.packed+token]=floatBitsToUint(scale)|poison;
     } else {
         uint q=p.qx+token*p.qx_stride+lane*10;
-        w[q]=floatBitsToUint(scale);
+        w[q]=floatBitsToUint(scale)|poison;
         [[unroll]] for(uint k=0;k<8;k++) w[q+1+k]=codes[k/4][k%4];
         w[q+9]=uint(total);
     }

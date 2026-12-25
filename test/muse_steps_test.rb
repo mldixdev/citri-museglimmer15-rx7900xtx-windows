@@ -78,6 +78,17 @@ class MuseStepsTest < Minitest::Test
     end
   end
 
+  # Kernels without format constants too: with 64 threads the reductions of
+  # muse_norm_scalar_amd miss half of the row.
+  def test_every_kernel_for_waves_of_32_threads_loads_with_them
+    graph = Glimmer.allocate
+    Glimmer::WAVE32.each do |name|
+      [nil, [47, 16]].each { |formats| assert_equal :add_wave32_variant, graph.send(:prompt_loader, name, formats).first, name }
+    end
+    assert_equal [:add_variant, []], graph.send(:prompt_loader, 'muse_norm_scalar', nil)
+    assert_equal [:add_variant, [27, 0]], graph.send(:prompt_loader, 'decode_muse_prompt', [27, 0])
+  end
+
   # muse_norm_scalar_amd loads its operands in vectors of four words.
   def test_reservations_start_on_whole_vectors
     graph = Glimmer.allocate

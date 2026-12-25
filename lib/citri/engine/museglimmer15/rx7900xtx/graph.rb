@@ -139,12 +139,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           @prompt_kernels.each do |(k,formats),id|
             set_masks&.call(id)
             code = binaries[k] ||= File.binread(shader_path(k))
-            status = if formats
-                       Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
-                     elsif k == 'prompt_attention'
+            status = if k == 'prompt_attention' && !formats
                        Compute.add_matrix_kernel(ctx, code, code.bytesize, 0)
                      else
-                       Compute.add_kernel(ctx, code, code.bytesize)
+                       loader, constants = prompt_loader(k, formats)
+                       Compute.public_send(loader,ctx,code,code.bytesize,constants.size,constants.pack('L*'))
                      end
             Compute.check(status)
           end
@@ -290,6 +289,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def record_extra_schedules(ctx, previous, readback); end
     def attention_workspace(stride, slots) = reserve(stride*slots)
     def variant_loader(_shader) = :add_variant
+    def prompt_loader(shader, formats) = [variant_loader(shader), formats || []]
     def weight_layout(tensor) = tile_formats[tensor.type]&.last
     def projection_format(tensor) = tile_formats.fetch(tensor.type, [1]).first
     def extra_transfer_ranges = []
