@@ -55,6 +55,15 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(binding=0,std430) restrict readonly buffer Words { uint words[]; };
 // Weight tensors start 16-word aligned, and p.qx is a multiple of four words.
 layout(binding=0,std430) restrict readonly buffer Quads { uvec4 quads[]; };
+// WEIGHTS_BINDING: the binding of the arena that holds the weights, when it
+// is not this one (the drafter's output head is the target's).
+#ifdef WEIGHTS_BINDING
+layout(binding=WEIGHTS_BINDING,std430) restrict readonly buffer WeightQuads { uvec4 weight_quads[]; };
+layout(binding=WEIGHTS_BINDING,std430) restrict readonly buffer Factors { uint factor_words[]; };
+#else
+#define weight_quads quads
+#define factor_words words
+#endif
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,stats,stats_stride,tokens; } p;
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 #define ACC(T) MAT(T,gl_MatrixUseAccumulator)
@@ -105,7 +114,7 @@ void main() {
         [[unroll]] for(uint b=0;b<8;b+=BLOCKS) STEP {
             uvec4 q[BLOCKS][TILES];
             MAT(int8_t,gl_MatrixUseB) x[2*BLOCKS];
-            [[unroll]] for(uint n=0;n<BLOCKS;n++) [[unroll]] for(uint m=0;m<TILES;m++) q[n][m]=quads[at[m]/4+(8*g+b+n)*16+row];
+            [[unroll]] for(uint n=0;n<BLOCKS;n++) [[unroll]] for(uint m=0;m<TILES;m++) q[n][m]=weight_quads[at[m]/4+(8*g+b+n)*16+row];
             [[unroll]] for(uint k=0;k<2*BLOCKS;k++) coopMatLoad(x[k],w,group_at+(2*b+k)*64,4,gl_CooperativeMatrixLayoutColumnMajor);
             [[unroll]] for(uint k=0;k<2*BLOCKS;k++) [[unroll]] for(uint m=0;m<TILES;m++) {
                 uvec2 codes=k%2==0 ? q[k/2][m].xy : q[k/2][m].zw;
@@ -116,7 +125,7 @@ void main() {
             }
         }
         uint factors[TILES][8];
-        [[unroll]] for(uint m=0;m<TILES;m++) [[unroll]] for(uint i=0;i<8;i++) factors[m][i]=words[at[m]+blocks*64+16*g+2*i+upper];
+        [[unroll]] for(uint m=0;m<TILES;m++) [[unroll]] for(uint i=0;i<8;i++) factors[m][i]=factor_words[at[m]+blocks*64+16*g+2*i+upper];
         uint total_at=(group_at+1024)/4+2*row;
         float total=float(sum4(quads[total_at])+sum4(quads[total_at+1]));
         [[unroll]] for(uint m=0;m<TILES;m++) [[unroll]] for(uint i=0;i<8;i++) {

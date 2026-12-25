@@ -22,7 +22,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     LATTICE_WORDS = CANDIDATES + CANDIDATES*CANDIDATES
     # A forecast scores the first seven proposals, which with the anchor fill
     # the widest fast verification (eight rows). Another run (REST_MODE)
-    # scores the other eight, for a verification of sixteen rows.
+    # scores the other eight, for a verification of sixteen rows. Where
+    # muse_verify_steps runs, a forecast scores all fifteen: on an RX 7900 XTX
+    # that takes less than the seven did.
     PROPOSALS = 7
     REST = BLOCK-1-PROPOSALS
     attr_reader :gather, :inject_position, :anchor, :taps, :mask, :sources, :head
@@ -53,7 +55,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       super(draft, 0...LAYERS, capacity, batch: BLOCK)
     end
 
-    def lattice_bytes = PROPOSALS*LATTICE_WORDS*4
+    def lattice_bytes = (@head_input ? BLOCK-1 : PROPOSALS)*LATTICE_WORDS*4
     def rest_bytes = REST*LATTICE_WORDS*4
     def window = meta('attention.sliding_window')
 
@@ -76,7 +78,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @part = :forecast
       super
       main = [@prompt_base, @prompt_params, @prompt_dispatches]
-      @part_schedules = {INJECT_MODE => :inject, REST_MODE => :rest}.transform_values do |part|
+      parts = {INJECT_MODE => :inject}
+      parts[REST_MODE] = :rest if @rest_first
+      @part_schedules = parts.transform_values do |part|
         @part = part
         super()
         [@prompt_base, @prompt_params, @prompt_dispatches]
@@ -90,7 +94,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       ops = super
       ops.each { |kernel, _, args| args[0] = prompt_kernel(*args[0]) if kernel == :direct && args[0].is_a?(Array) }
       last = ops.index { |op| op.equal?(@inject_last) } or raise 'injection ops were rewritten'
-      rest = ops.index { |op| op.equal?(@rest_first) } or raise 'proposal ops were rewritten'
+      rest = @rest_first ? ops.index { |op| op.equal?(@rest_first) } : ops.size
+      raise 'proposal ops were rewritten' unless rest
       case @part
       when :inject then ops.first(last+1)
       when :rest then ops.drop(rest)
@@ -111,6 +116,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       Compute.check(Compute.begin_extra(ctx, INJECT_MODE-2))
       record_prompt_rows(ctx, previous, @batch, @part_schedules.fetch(INJECT_MODE).last)
       Compute.check(Compute.finish(ctx))
+      return unless @part_schedules.key?(REST_MODE)
       # The inputs' memory may hold the forecast's results by now: no copies.
       Compute.check(Compute.begin_extra(ctx, REST_MODE-2))
       Compute.inputs(ctx, [])
@@ -140,6 +146,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def prompt_attention_kernel = "muse_prompt_attention#{prompt_attention_waves}"
     # Only the prompt schedule runs.
     def record_scalar_grids(ctx); end
+
+    # The head's kernel for the whole block reads its activations together too.
+    def packed_inputs = @head_input ? super.merge(@head_input => BLOCK) : super
 
     def record_aux_outputs(ctx, width)
       Compute.output(ctx, @output*4, lattice_bytes)
@@ -294,7 +303,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # Top-16 candidates of the proposal rows (block rows 1 to 15) and their
-    # transition scores, the first PROPOSALS and the REST as separate ops.
+    # transition scores, together or the first PROPOSALS and the REST as
+    # separate ops.
     def lattice(x)
       @layer = nil
       y = input_norm(x, nil, 'output_norm').last
@@ -302,21 +312,28 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       gate = matrix('selector_hidden', norm(x, 'output_norm', @emb))
       offset, t, = weight('output.weight')
       cols, = t.dims
-      logits = reserve(8*@vocab)
+      @head_input = @quantized.fetch(y) if strips?(t) && MuseGlimmer.steps?
+      logits = reserve((@head_input ? BLOCK : 8)*@vocab)
       tables = %w[selector_predecessor selector_successor].map { |name| @model.tensors.fetch(name + '.weight') }
       tables.each { |table| raise ArgumentError, "#{table.name} of #{@model.path} must be BF16, not #{table.type}" unless table.type == 'BF16' }
       @predecessor, @successor = Array.new(2) { reserve(@vocab*RANK/2) }
       result = alloc(@emb)
       before = 0
-      [[0, PROPOSALS], [PROPOSALS, REST]].each do |first, rows|
+      (@head_input ? [[0, BLOCK-1]] : [[0, PROPOSALS], [PROPOSALS, REST]]).each do |first, rows|
         # One kernel reads the head once for up to eight rows, as
-        # verification does.
+        # verification does, or for the block, whose first row (the anchor's)
+        # is no proposal.
         params = [0, @quantized.fetch(y)+(first+1)*10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, rows]
-        kernel, group_rows = strips?(t) ? ['muse_rows8_head', 32] : ['muse_verify_rows8_head', 8]
-        direct_variant(kernel, [projection_format(t), 0], params, @vocab/group_rows, 1)
+        if @head_input
+          params[1], params[12] = @head_input, BLOCK
+          direct_variant('muse_verify_int8_head', [projection_format(t), BLOCK], params, @vocab/32, 1)
+        else
+          kernel, group_rows = strips?(t) ? ['muse_rows8_head', 32] : ['muse_verify_rows8_head', 8]
+          direct_variant(kernel, [projection_format(t), 0], params, @vocab/group_rows, 1)
+        end
         @rest_first = @dispatches.last if first.positive?
         lists = Array.new(2) { reserve(rows*((@vocab+255)/256)*CANDIDATES*2) }
-        input, count, pass = logits, @vocab, 0
+        input, count, pass = @head_input ? logits+@vocab : logits, @vocab, 0
         loop do
           groups = (count+255)/256
           out = lists[pass%2]
