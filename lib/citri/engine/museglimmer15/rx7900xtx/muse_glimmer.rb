@@ -542,6 +542,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # Sixteen-position tiles in each split of muse_window_attention.
     WINDOW_TILES = 6
+    # The most splits muse_merge_attention takes.
+    MERGED_SPLITS = 64
     # A window of W positions touches (W + 29)/16 + 1 tiles from sixteen rows.
     def joined_splits(args)
       args[10].zero? ? SHORT_FULL_SPLITS : ((args[11] + 29)/16 + WINDOW_TILES)/WINDOW_TILES
@@ -579,7 +581,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       return unless op[0] == 1 && merge && merge[0].is_a?(Integer) && merge[0].zero? && merge[2][0] == 13 && unit && unit[0] == :direct
       dim, kvheads, repeat, _, _, ring, = op[2].drop(5)
       # What the kernels are written for: 32 heads over two K/V heads, and rings of whole tiles.
-      return unless [dim, kvheads, repeat] == [128, 2, 16] && (ring % 16).zero? && joined_splits(op[2]) <= 64
+      return unless [dim, kvheads, repeat] == [128, 2, 16] && (ring % 16).zero? && joined_splits(op[2]) <= MERGED_SPLITS
       branch, _, vector, sum, weight, qx, _, eps, width = unit = unit[2][1].unpack('L16')
       packed = unit[13]
       [qx, packed] if [branch, sum, weight, eps].all?(&:zero?) && vector == merge[2][3] && width == 32*dim && packed.positive?

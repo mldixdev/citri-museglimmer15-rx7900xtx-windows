@@ -203,7 +203,8 @@ void main() {
             [[unroll]] for(uint i=0;i<16;i++) largest=max(largest,s[i/8][i%8]);
             largest=max(largest,subgroupShuffleXor(largest,16));
             top=max(top,largest+origin);
-            float shift=top==-1.0/0.0 ? 0.0 : top-origin, factor=exp2(-shift);
+            // The first origin may lie below -128; there are no sums to scale yet, and the factor must be finite.
+            float shift=top==-1.0/0.0 ? 0.0 : top-origin, factor=exp2(min(-shift,126.0));
             added=0;
             [[unroll]] for(uint i=0;i<16;i++) { f[i]=exp2(s[i/8][i%8]-shift); added+=f[i]; }
             [[unroll]] for(uint d=0;d<8;d++) sums[d]=sums[d]*factor;

@@ -102,6 +102,13 @@ class MuseJoinedAttentionTest < Minitest::Test
     unchanged.(graph(16), ops(ring: 2560))
   end
 
+  # The sizes the kernels are written for are the ones the schedule gives them.
+  def test_the_kernels_and_the_schedule_agree_on_the_sizes
+    define = ->(shader, name) { File.read(File.expand_path("../shaders/#{shader}.comp", __dir__))[/^#define #{name} (\d+)/, 1].to_i }
+    assert_equal Glimmer::WINDOW_TILES, define.('muse_window_attention', 'TILES')
+    assert_equal Glimmer::MERGED_SPLITS, define.('muse_merge_attention', 'SPLITS')
+  end
+
   # The most tiles a window can touch fit in its splits, wherever it starts.
   def test_the_splits_cover_a_window_at_any_position
     [1, 2047, 2048, 2049, 5000, 70_001].each do |base|

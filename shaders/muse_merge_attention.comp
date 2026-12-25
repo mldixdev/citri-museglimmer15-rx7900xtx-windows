@@ -36,12 +36,15 @@ float half_rtne(float v) {
     return n;
 }
 #define FETCH(slot,from) [[unroll]] for(uint n=0;n<BATCH;n++) x[slot][n]=means[mean_at+min((from)+n,p.splits-1)*16]
+// The splits past the used ones were not written: their memory may hold NaNs.
 #define ADD(slot,from) { \
     vec4 k[BATCH/4]; \
     [[unroll]] for(uint n=0;n<BATCH/4;n++) k[n]=shares[head*(SPLITS/4)+(from)/4+n]; \
     [[unroll]] for(uint n=0;n<BATCH;n++) { \
-        float share=(from)+n<used ? k[n/4][n%4] : 0.0; \
-        [[unroll]] for(uint i=0;i<4;i++) { f16vec2 two=unpackFloat2x16(x[slot][n][i]); y[2*i]=fma(float(two.x),share,y[2*i]); y[2*i+1]=fma(float(two.y),share,y[2*i+1]); } \
+        bool filled=(from)+n<used; \
+        float share=filled ? k[n/4][n%4] : 0.0; \
+        uvec4 mean=filled ? x[slot][n] : uvec4(0); \
+        [[unroll]] for(uint i=0;i<4;i++) { f16vec2 two=unpackFloat2x16(mean[i]); y[2*i]=fma(float(two.x),share,y[2*i]); y[2*i+1]=fma(float(two.y),share,y[2*i+1]); } \
     } }
 // Batch k: the one after it loads while it adds.
 #define NEXT(k) if(used>(k)*BATCH) { if(used>((k)+1)*BATCH) { FETCH(((k)+1)%2,((k)+1)*BATCH); } ADD((k)%2,(k)*BATCH) }

@@ -86,6 +86,11 @@ class MuseStepsTest < Minitest::Test
       [nil, [47, 16]].each { |formats| assert_equal :add_wave32_variant, graph.send(:prompt_loader, name, formats).first, name }
     end
     assert_equal [:add_variant, []], graph.send(:prompt_loader, 'muse_norm_scalar', nil)
+    # The sources that count on 32 threads: they name the size in their guards.
+    sources = Dir[File.expand_path('../shaders/muse_{norm_blocks,merge_attention,window_attention,full_attention,rows_steps,verify_steps}.comp', __dir__)].map { |path| File.basename(path) }
+    rules = File.read(File.expand_path('../ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk', __dir__)).scan(%r{^build/(\w+)\.spv: shaders/(\w+\.comp)})
+    assert_equal 6, sources.size
+    rules.each { |kernel, source| assert_includes Glimmer::WAVE32, kernel if sources.include?(source) }
     assert_equal [:add_variant, [27, 0]], graph.send(:prompt_loader, 'decode_muse_prompt', [27, 0])
   end
 
