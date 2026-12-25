@@ -17,6 +17,13 @@ module Citri
   #   refs/main                            the last commit main pointed to
   module HFCache
     PARTIAL = '.downloadInProgress'.freeze
+    # What a connection that fails raises. A download goes on by itself until
+    # it has failed this many times without a new byte.
+    CONNECTION = [SocketError, EOFError, Timeout::Error, OpenSSL::SSL::SSLError, Net::HTTPBadResponse, Errno::ECONNREFUSED, Errno::ECONNRESET,
+                  Errno::ECONNABORTED, Errno::ETIMEDOUT, Errno::EHOSTUNREACH, Errno::ENETUNREACH, Errno::ENETDOWN, Errno::EPIPE].freeze
+    ATTEMPTS = 4
+    # Disk space that a download leaves, for the rest of the system.
+    SPARE = 10**9
 
     module_function
 
@@ -42,18 +49,20 @@ module Citri
       commit ||= self.commit(repo, dir)
       final = File.join(dir, 'snapshots', commit, path)
       return final if whole?(final, size)
-      raise IOError, "#{repo}/#{path} is not in the Hugging Face cache, and the Hub is unreachable" if offline?
       unless size && sha256
+        online!(repo, path)
         entry = tree(repo, commit).find { |f| f['path'] == path } or raise ArgumentError, "#{repo} has no #{path}"
         size, sha256 = entry.fetch('size'), entry.dig('lfs', 'oid')
       end
       oid = sha256 || entry.fetch('oid')
       blob = File.join(dir, 'blobs', oid)
-      lock(dir, oid) do
-        unless whole?(final, size)
-          download("#{endpoint}#{repo}/resolve/#{commit}/#{path}", blob, size, path, sha256) unless whole?(blob, size)
-          link(blob, final)
+      lock(dir, oid, path) do
+        next if whole?(final, size)
+        unless (whole?(blob, size) && right?(blob, sha256, path)) || adopt(dir, path, blob, size, sha256)
+          online!(repo, path)
+          download("#{endpoint}#{repo}/resolve/#{commit}/#{path}", blob, size, path, sha256)
         end
+        link(blob, final)
       end
       final
     end
@@ -71,6 +80,34 @@ module Citri
     end
 
     def whole?(file, size) = File.exist?(file) && (!size || File.size(file) == size)
+
+    # Whether a file's bytes are the right ones; it is deleted if not. Neither
+    # the connection nor the disk says when it changes a bit, and what other
+    # tools downloaded may not have been checked.
+    def right?(file, sha256, name)
+      return true unless sha256
+      warn "citri: checking #{name}"
+      return true if OpenSSL::Digest::SHA256.file(file).hexdigest == sha256
+      File.delete(file)
+      false
+    end
+
+    # Makes the blob from another commit's snapshot: where Windows has no
+    # symbolic links, other tools may keep a file only there.
+    def adopt(dir, path, blob, size, sha256)
+      return false unless sha256
+      snapshots = File.join(dir, 'snapshots')
+      Dir.glob(File.join('*', path), base: snapshots).any? do |name|
+        other = File.join(snapshots, name)
+        next unless whole?(other, size)
+        FileUtils.mkdir_p(File.dirname(blob))
+        FileUtils.rm_f(blob)
+        File.link(other, blob)
+        right?(blob, sha256, path)
+      rescue SystemCallError # no links on this disk
+        false
+      end
+    end
 
     # Symbolic links, as the other tools make them. Windows keeps those for
     # administrators and developers: there, a hard link, or on a disk without
@@ -99,8 +136,9 @@ module Citri
           commit = main&.fetch('targetCommit')
           if commit&.match?(/\A\h{40}\z/)
             FileUtils.mkdir_p(File.dirname(ref))
-            File.write("#{ref}.tmp", commit)
-            File.rename("#{ref}.tmp", ref)
+            written = "#{ref}.#{Process.pid}.tmp"
+            File.write(written, commit)
+            move(written, ref)
             return commit
           end
         rescue SystemCallError, IOError, SocketError, Timeout::Error, OpenSSL::SSL::SSLError, Net::HTTPError, JSON::ParserError, KeyError => e
@@ -114,6 +152,10 @@ module Citri
     end
 
     def offline? = @offline || ENV['HF_HUB_OFFLINE'].to_s.match?(/\A(1|true|yes|on)\z/i)
+
+    def online!(repo, path)
+      raise IOError, "#{repo}/#{path} is not in the Hugging Face cache, and the Hub is unreachable" if offline?
+    end
 
     def tree(repo, commit)
       (@trees ||= {})[[repo, commit]] ||= get_json("api/models/#{repo}/tree/#{commit}?recursive=true")
@@ -136,6 +178,7 @@ module Citri
       5.times do
         location = nil
         Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == 'https') do |http|
+          http.ignore_eof = false # a body that ends early is an error
           http.request(Net::HTTP::Get.new(uri, headers(uri).merge(extra))) do |response|
             if response.is_a?(Net::HTTPRedirection)
               location = response['location']
@@ -155,22 +198,76 @@ module Citri
     def download(url, blob, size, name, sha256)
       partial = blob + PARTIAL
       FileUtils.mkdir_p(File.dirname(blob))
-      done = File.exist?(partial) ? File.size(partial) : 0
-      done = 0 if done > size
-      receive(url, partial, done, size, name) if done < size
-      raise IOError, "#{name}: downloaded #{File.size(partial)} of #{size} bytes" unless File.size(partial) == size
-      check(partial, sha256, name)
-      File.rename(partial, blob)
+      failures = 0
+      while (done = size_on_disk(partial, size)) < size
+        check_space(partial, size-done, name)
+        begin
+          receive(url, partial, done, size, name)
+        rescue *CONNECTION => e
+          now = size_on_disk(partial, size)
+          failures = now > done ? 1 : failures+1
+          if failures == ATTEMPTS
+            raise IOError, format('cannot download %s from %s: %s. %.1f of %.1f GB are on disk; start again to go on from there',
+                                  name, URI(url).host, e.message, now / 1e9, size / 1e9)
+          end
+          warn "citri: the connection failed (#{e.message}); trying again"
+          sleep 2**failures
+        end
+      end
+      unless right?(partial, sha256, name)
+        raise IOError, "#{name}: the download was damaged (its SHA-256 is another) and is deleted; start again to download it anew"
+      end
+      move(partial, blob)
+    end
+
+    def size_on_disk(partial, size)
+      done = File.size?(partial) || 0
+      done > size ? 0 : done
+    end
+
+    def check_space(partial, bytes, name)
+      free = free_space(File.dirname(partial))
+      return if free.nil? || free >= bytes+SPARE
+      raise IOError, format('%s needs %.1f GB on the disk of %s, which has %.1f GB free. Free some space, or set HF_HOME to a folder on another disk',
+                            name, (bytes+SPARE) / 1e9, root, free / 1e9)
+    end
+
+    # The bytes that may still be written to the disk of a folder, or nil
+    # where this does not know how to ask.
+    def free_space(dir)
+      return unless Gem.win_platform?
+      require 'fiddle'
+      ask = Fiddle::Function.new(Fiddle.dlopen('kernel32')['GetDiskFreeSpaceExW'], [Fiddle::TYPE_VOIDP]*4, Fiddle::TYPE_INT)
+      free = "\0"*8
+      free.unpack1('Q') unless ask.call("#{dir}\0".encode('UTF-16LE'), free, nil, nil).zero?
+    end
+
+    # Renames a file, waiting for a program that has it open, such as a virus
+    # scanner.
+    def move(from, to)
+      tries = 0
+      begin
+        File.rename(from, to)
+      rescue Errno::EACCES
+        raise IOError, "another program has #{from} open; start again when it has finished" if (tries += 1) == 20
+        sleep 0.5
+        retry
+      end
     end
 
     def receive(url, partial, done, size, name)
-      range = done.positive? ? {'range' => "bytes=#{done}-"} : {}
+      extra = {'accept-encoding' => 'identity'}
+      extra['range'] = "bytes=#{done}-" if done.positive?
       reported = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      request(URI(url), range) do |response|
-        unless response.is_a?(Net::HTTPSuccess)
-          raise IOError, "#{response.code} downloading #{name}"
+      request(URI(url), extra) do |response|
+        raise IOError, "#{response.code} downloading #{name}" unless response.is_a?(Net::HTTPSuccess)
+        resumed = response.is_a?(Net::HTTPPartialContent)
+        total = resumed ? response['content-range'].to_s[%r{/(\d+)\z}, 1]&.to_i : response.content_length
+        unless total == size
+          raise IOError, "#{URI(url).host} sent another file (#{total || 'some'} bytes) instead of #{name} (#{size} bytes). " \
+                         'Perhaps a proxy or a sign-in page answers in its place'
         end
-        done = 0 unless response.is_a?(Net::HTTPPartialContent)
+        done = 0 unless resumed
         File.open(partial, done.zero? ? 'wb' : 'ab') do |io|
           response.read_body do |chunk|
             io.write(chunk)
@@ -180,29 +277,25 @@ module Citri
             reported = now
             $stderr.printf("\rcitri: downloading %s: %.1f / %.1f GB", name, done / 1e9, size / 1e9)
           end
+          io.fsync
         end
+      ensure
+        $stderr.puts
       end
-      $stderr.puts
     rescue Errno::ENOSPC
-      raise IOError, format('the disk is full: %s needs %.1f GB more in %s. Free some space and start again to go on from here, ' \
-                            'or set HF_HOME to a folder on another disk', name, (size - File.size(partial)) / 1e9, root)
-    end
-
-    # Neither the connection nor the disk says when it changes a bit.
-    def check(file, sha256, name)
-      return unless sha256
-      warn "citri: checking #{name}"
-      return if OpenSSL::Digest::SHA256.file(file).hexdigest == sha256
-      File.delete(file)
-      raise IOError, "#{name}: the download was damaged (its SHA-256 is another) and is deleted; start again to download it anew"
+      raise IOError, format('the disk is full: %s needs %.1f GB more. Free some space and start again to go on with %s, ' \
+                            'or delete that file and set HF_HOME to a folder on another disk', name, (size - File.size(partial)) / 1e9, partial)
     end
 
     # The lock file huggingface_hub and llama.cpp also take for a blob.
-    def lock(dir, oid)
+    def lock(dir, oid, name)
       path = File.join(File.dirname(dir), '.locks', File.basename(dir), "#{oid}.lock")
       FileUtils.mkdir_p(File.dirname(path))
       File.open(path, File::RDWR | File::CREAT, 0o644) do |io|
-        io.flock(File::LOCK_EX)
+        unless io.flock(File::LOCK_EX | File::LOCK_NB)
+          warn "citri: another program is downloading #{name}; waiting for it"
+          io.flock(File::LOCK_EX)
+        end
         yield
       end
     end

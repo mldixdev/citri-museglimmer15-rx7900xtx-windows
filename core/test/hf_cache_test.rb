@@ -13,13 +13,14 @@ class HFCacheTest < Minitest::Test
   SHA256 = Digest::SHA256.hexdigest(DATA)
   PIN = 'c' * 40
 
-  # A Hub with one repository and one file. It can stop sending after a given
-  # byte, as an interrupted download does, or send a wrong byte.
+  # A Hub with one repository and one file. It can close the connection after a
+  # given byte (each one at the next of @cuts), send a wrong byte, or a page.
   def setup
     @dir = Dir.mktmpdir('citri-hf-')
     @requests = []
     @asked = []
-    @cut = @damage = nil
+    @cuts = []
+    @damage = @page = nil
     started = Queue.new
     @server = WEBrick::HTTPServer.new(Port: 0, BindAddress: '127.0.0.1', Logger: WEBrick::Log.new(File::NULL), AccessLog: [],
                                       StartCallback: -> { started << true })
@@ -34,10 +35,19 @@ class HFCacheTest < Minitest::Test
         @requests << req['range']
         first = req['range'].to_s[/bytes=(\d+)-/, 1].to_i
         res.status = 206 if first.positive?
+        res['content-range'] = "bytes #{first}-#{DATA.bytesize-1}/#{DATA.bytesize}" if first.positive?
         body = DATA.byteslice(first..)
-        body = body.byteslice(0, @cut - first) if @cut
+        res['content-length'] = body.bytesize
+        cut = @cuts.shift
+        body = body.byteslice(0, cut-first) if cut
         body.setbyte(1000, body.getbyte(1000) ^ 1) if @damage
         res.body = body
+        res.keep_alive = false
+        if @page
+          res.status = 200
+          res['content-length'] = @page.bytesize
+          res.body = @page
+        end
       end
     end
     @thread = Thread.new { @server.start }
@@ -63,6 +73,9 @@ class HFCacheTest < Minitest::Test
   def fetch_pinned = Citri::HFCache.fetch('o/r', 'sub/w.gguf', commit: PIN, size: DATA.bytesize, sha256: SHA256)
   def repo = File.join(ENV['HF_HUB_CACHE'], 'models--o--r')
   def blob = File.join(repo, 'blobs', SHA256)
+  def partial = blob + Citri::HFCache::PARTIAL
+  def write(path, data) = FileUtils.mkdir_p(File.dirname(path)) && File.binwrite(path, data)
+  def refused(&) = assert_raises(IOError) { Citri::HFCache.stub(:sleep, nil, &) }.message
 
   def test_download_stores_blob_snapshot_and_ref
     path = fetch
@@ -81,14 +94,41 @@ class HFCacheTest < Minitest::Test
     assert_equal [nil], @requests
   end
 
+  def test_a_lost_connection_is_taken_up_again
+    @cuts = [100_000, 200_000, 250_000]
+    Citri::HFCache.stub(:sleep, nil) { assert_equal DATA, File.binread(fetch) }
+    assert_equal [nil, 'bytes=100000-', 'bytes=200000-', 'bytes=250000-'], @requests
+  end
+
   def test_interrupted_download_resumes
-    @cut = 100_000
-    assert_raises(IOError) { fetch }
-    partial = Dir[File.join(@dir, 'models--o--r', 'blobs', '*' + Citri::HFCache::PARTIAL)]
-    assert_equal [100_000], partial.map { |f| File.size(f) }
-    @cut = nil
+    @cuts = [100_000] * 10
+    message = refused { fetch }
+    assert_match(/0\.0 of 0\.0 GB are on disk/, message)
+    assert_match(/start again/i, message)
+    assert_equal 100_000, File.size(partial)
+    @cuts, @requests = [], []
     assert_equal DATA, File.binread(fetch)
-    assert_equal [nil, 'bytes=100000-'], @requests
+    assert_equal ['bytes=100000-'], @requests
+  end
+
+  def test_no_connection
+    closed = TCPServer.open('127.0.0.1', 0) { |server| server.addr[1] }
+    ENV['HF_ENDPOINT'] = "http://127.0.0.1:#{closed}"
+    message = refused { fetch_pinned }
+    assert_includes message, "127.0.0.1"
+    assert_match(/start again/i, message)
+    refute_includes message, "\n"
+  end
+
+  # A proxy's or a mirror's page, with a good answer's code.
+  def test_a_page_instead_of_the_file_leaves_what_there_was
+    write(partial, DATA.byteslice(0, 100_000))
+    @page = '<html>Sign in</html>'
+    assert_match(/another file/, refused { fetch_pinned })
+    assert_equal 100_000, File.size(partial)
+    @page = nil
+    assert_equal DATA, File.binread(fetch_pinned)
+    assert_equal 'bytes=100000-', @requests.last
   end
 
   def test_offline_uses_the_cache
@@ -139,6 +179,59 @@ class HFCacheTest < Minitest::Test
     assert_equal 1, @requests.size
   end
 
+  def test_a_pinned_file_that_another_commit_brought_works_offline
+    fetch
+    ENV['HF_HUB_OFFLINE'] = '1'
+    assert_equal DATA, File.binread(fetch_pinned)
+  end
+
+  # llama.cpp and huggingface_hub leave no blob where they cannot link to it.
+  def test_a_file_that_is_only_in_another_snapshot_is_used
+    skip unless Gem.win_platform?
+    other = File.join(repo, 'snapshots', 'd' * 40, 'sub/w.gguf')
+    write(other, DATA)
+    ENV['HF_HUB_OFFLINE'] = '1'
+    assert File.identical?(other, fetch_pinned)
+    assert_empty @requests
+  end
+
+  def test_files_on_disk_with_a_wrong_byte_are_not_used
+    wrong = DATA.dup.tap { |data| data.setbyte(5, data.getbyte(5) ^ 1) }
+    other = File.join(repo, 'snapshots', 'd' * 40, 'sub/w.gguf')
+    [blob, other].each { |path| write(path, wrong) }
+    assert_equal DATA, File.binread(fetch_pinned)
+    assert_equal wrong, File.binread(other)
+  end
+
+  def test_too_little_space_is_said_before_the_download
+    Citri::HFCache.stub(:free_space, 10**9) do
+      message = refused { fetch_pinned }
+      assert_match(/1\.0 GB/, message)
+      assert_includes message, 'HF_HOME'
+    end
+    assert_empty @requests
+    refute File.exist?(partial)
+  end
+
+  def test_the_free_space_of_a_folder
+    skip unless Gem.win_platform?
+    folder = File.join(@dir, "Jos\u00e9 \u8a9e").tap { |dir| Dir.mkdir(dir) }
+    assert_operator Citri::HFCache.free_space(folder), :>, 0
+    assert_nil Citri::HFCache.free_space(File.join(@dir, 'not there'))
+  end
+
+  # A virus scanner, for one.
+  def test_a_download_that_another_program_has_open
+    rename, tries = File.method(:rename), 0
+    busy = lambda do |from, to|
+      raise Errno::EACCES if from == partial && (tries += 1) < 4
+      rename.call(from, to)
+    end
+    File.stub(:rename, busy) { Citri::HFCache.stub(:sleep, nil) { assert_equal DATA, File.binread(fetch_pinned) } }
+    File.delete(fetch_pinned, blob)
+    File.stub(:rename, ->(*) { raise Errno::EACCES }) { assert_includes refused { fetch_pinned }, partial }
+  end
+
   def test_a_damaged_download_is_refused_and_removed
     @damage = true
     [-> { fetch_pinned }, -> { fetch }].each do |download|
@@ -163,8 +256,8 @@ class HFCacheTest < Minitest::Test
         unlimited_write(bytes)
       end
     end
-    message = assert_raises(IOError) { fetch_pinned }.message
-    assert_includes message, @dir
+    message = refused { fetch_pinned }
+    assert_includes message, partial
     assert_includes message, 'HF_HOME'
     disk = 10**9
     assert_equal DATA, File.binread(fetch_pinned)
