@@ -149,6 +149,32 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # so that a context the card cannot hold fails before the first request.
     def allocate(sampling) = bind(prepare_sampling(sampling, []), 0)
 
+    # The name of the graphics card, once allocated.
+    def card = Compute.device_name(@target.context)
+
+    # Every width in which drafts are verified, and single steps.
+    CHECKED_WINDOWS = [16, 8, 7, 6, 5, 4, 3, 2, 1, 8, 4].freeze
+
+    # For SelfCheck, before any request: reads the first ids as a prompt and
+    # the rest as verified drafts. Returns the target's rows after those (the
+    # likeliest tokens and their scores), and leaves the context empty.
+    def check_rows(ids, prompt_tokens)
+      if @share_drafter
+        @drafter.evict
+        @target.restore_prefill_images
+      end
+      @target.rewind(0, nil)
+      @target.prefill(ids.first(prompt_tokens))
+      rest = ids.drop(prompt_tokens)
+      CHECKED_WINDOWS.flat_map do |width|
+        window = rest.shift(width)
+        next [@target.step(window.first)] if width == 1
+        @target.verify(window).tap { @target.commit((0...width).to_a) }
+      end
+    ensure
+      @target.rewind(0, nil)
+    end
+
     private
 
     def prepare_sampling(sampling, ids) = sampling.for_generation(@vocab, ids)

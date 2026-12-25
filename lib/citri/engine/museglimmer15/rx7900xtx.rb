@@ -4,6 +4,7 @@ require_relative 'rx7900xtx/models'
 require_relative 'rx7900xtx/images'
 require_relative 'rx7900xtx/muse_chat'
 require_relative 'rx7900xtx/muse_prompt_cache'
+require_relative 'rx7900xtx/self_check'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   include Citri::OpenAI
@@ -33,7 +34,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--enable-tolerant-tool-calls' => 'Also accept function calls that differ from the template\'s format (default: return them as text)',
       '--cache-sessions N' => 'Cached sessions including the active one (default 4)',
       '--cache-storage MODE' => 'Prompt cache storage: file or ram (default ram)',
-      '--cache-size MIB' => 'Prompt cache budget in MiB (default 4096)'
+      '--cache-size MIB' => 'Prompt cache budget in MiB (default 4096)',
+      '--enable-self-check' => 'Check at every start that the graphics card computes what it should (default: once for each driver)',
+      '--disable-self-check' => 'Never check it'
     }
   end
 
@@ -67,7 +70,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, vision_device: :auto, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 4096,
-                 tolerant_tool_calls: false, recode: nil, share_drafter: false)
+                 tolerant_tool_calls: false, recode: nil, share_drafter: false, self_check: nil)
     explicit = !context_size.nil?
     @context_size = integer('context-size', context_size) if explicit
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
@@ -77,6 +80,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     raise ArgumentError, 'tolerant-tool-calls must be enabled or disabled' unless [true, false].include?(tolerant_tool_calls)
     @tolerant_tool_calls = tolerant_tool_calls
     raise ArgumentError, 'recode must be enabled or disabled' unless [nil, true, false].include?(recode)
+    raise ArgumentError, 'self-check must be enabled or disabled' unless [nil, true, false].include?(self_check)
     gpu_index = integer('gpu', gpu) if gpu
     raise ArgumentError, 'GPU index must be nonnegative' if gpu_index&.negative?
     self.class.check_gpu(gpu_index, model)
@@ -121,6 +125,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
                                  ram_mib: budget, storage: storage, images: @images, image_token: @image_token,
                                  share_drafter: build.share, build: build)
     @cache.allocate(@defaults)
+    SelfCheck.run(self_check, SelfCheck.key(MuseGlimmer.driver, @cache.card), model) do
+      @cache.check_rows(Vocab.tokens(@vocab, SelfCheck.text), SelfCheck.prompt_tokens)
+    end
     if @images && @images.device != :cpu && (room = @cache.room_for_images) < @images.gpu_bytes
       lacking = "the image encoder needs #{@images.gpu_bytes / 2**20} MiB of GPU memory and #{room / 2**20} MiB can be made free"
       if @images.device == :auto

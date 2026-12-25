@@ -1,0 +1,70 @@
+#!/usr/bin/env ruby
+# Writes what SelfCheck compares with (self_check.json), as this card computes
+# it now, or asks llama.cpp's server, run with the same model, for the two
+# likeliest tokens at the same positions and says how far it is from the file.
+#
+#   diagnostics/self-check-results MODEL.gguf LEAD SCORE
+#   diagnostics/self-check-results --compare http://127.0.0.1:8080
+#
+# LEAD and SCORE are the tolerances of SelfCheck.compare. Those in the file are
+# four times the most that these ways of computing the same differ by, which
+# leaves room for other drivers: verifying one token at a time, reading eight
+# at a time or in two parts, and all of it with CITRI_MUSE_STEPS=0.
+require 'json'
+require 'net/http'
+require_relative '../lib/citri/engine/museglimmer15/rx7900xtx'
+
+Muse = Citri::Engine::MuseGlimmer15::RX7900XTX
+Check = Muse::SelfCheck
+PROMPT = 3_072 # more than the sliding window's 2,048 positions and its ring's 2,560
+VERIFIED = Muse::MusePromptCache::CHECKED_WINDOWS.sum
+
+if ARGV.first == '--compare'
+  url = ARGV.fetch(1)
+  post = lambda do |path, request|
+    reply = Net::HTTP.post(URI(url + path), JSON.generate(request), 'content-type' => 'application/json')
+    reply.is_a?(Net::HTTPSuccess) ? JSON.parse(reply.body) : abort("#{path}: #{reply.code} #{reply.body}")
+  end
+  ids = post.call('/tokenize', content: Check.text, add_special: true, parse_special: true).fetch('tokens')
+  abort "#{ids.size} tokens instead of #{PROMPT+VERIFIED}" unless ids.size == PROMPT+VERIFIED
+  others = Check.rows.each_with_index.filter_map do |(id, _, lead), i|
+    prompt = ids.first(PROMPT+i+1)
+    reply = post.call('/completion', prompt: prompt, n_predict: 1, temperature: 0, n_probs: 2, cache_prompt: true)
+    first, second = reply.fetch('completion_probabilities').first.fetch('top_logprobs')
+    there = first.fetch('logprob')-second.fetch('logprob')
+    puts format('%2d  here %6d by %6.3f  there %6d by %6.3f%s', i+1, id, lead, first['id'], there, id == first['id'] ? '' : '  other token')
+    [lead, id == first['id'], (lead-there).abs]
+  end
+  same = others.select { |_, equal, _| equal }
+  puts format('%d of %d tokens are the same, and their leads differ by %.3f on average', same.size, others.size, same.sum(&:last)/same.size)
+  exit(others.sum { |lead, equal, _| equal ? 0 : lead } <= Check.tolerance[:lead])
+end
+
+model, tolerance = ARGV.fetch(0), {lead: Float(ARGV.fetch(1)), score: Float(ARGV.fetch(2))}
+engine = Muse.new(model: model, draft: false, vision: false, context_size: 8192, self_check: false)
+vocab, cache = engine.instance_variable_get(:@vocab), engine.prompt_cache
+# The start of a source file, cut where it makes exactly the tokens to read.
+source = File.read(File.expand_path('../lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb', __dir__), encoding: 'UTF-8')
+size = (1..source.size).bsearch { |n| Muse::Vocab.tokens(vocab, source[0, n]).size > PROMPT+VERIFIED } - 1
+text = source[0, size]
+ids = Muse::Vocab.tokens(vocab, text)
+abort "#{ids.size} tokens instead of #{PROMPT+VERIFIED}" unless ids.size == PROMPT+VERIFIED
+found, again = Array.new(2) { cache.check_rows(ids, PROMPT) }
+abort 'The card gave two results for the same text' unless found == again
+engine.close
+rows = found.map do |row|
+  id, score, _, second = row.unpack('L<eL<e')
+  JSON.generate([id, score.round(3), (score-second).round(3)])
+end
+File.write(Check::FILE, <<~KNOWN)
+  {
+  "model": #{JSON.generate(Check.model_file(model))},
+  "prompt_tokens": #{PROMPT},
+  "tolerance": #{JSON.generate(tolerance)},
+  "text": #{JSON.generate(text)},
+  "rows": [
+  #{rows.join(",\n")}
+  ]
+  }
+KNOWN
+puts "#{Check::FILE}: #{rows.size} rows"
