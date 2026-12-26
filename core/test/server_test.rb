@@ -46,6 +46,17 @@ class ServerTest < Minitest::Test
     assert_equal ["http://127.0.0.1:#{port}/"], opened
   end
 
+  # Windows' firewall asks about a program that listens at all addresses.
+  def test_the_pcs_own_address_is_tried_first
+    tried = []
+    listen = lambda do |host, _|
+      tried << host
+      raise Errno::EADDRINUSE
+    end
+    TCPServer.stub(:new, listen) { assert_raises(ArgumentError) { Citri::Server.check('0.0.0.0', 8080) } }
+    assert_equal ['127.0.0.1'], tried
+  end
+
   def test_a_server_for_the_network_says_that_it_has_no_password
     assert_nil Citri::Server.warning('127.0.0.1', 8080)
     assert_nil Citri::Server.warning('::1', 8080)

@@ -63,9 +63,10 @@ module Citri
 
     # What would keep the server from starting, before an engine loads. Windows
     # gives a program all addresses also when another one has the port at one of
-    # them, and that one would answer the browser.
+    # them, and that one would answer the browser. That one comes first: for all
+    # addresses, Windows' firewall asks.
     def self.check(host, port)
-      [host, LOCAL[host]].compact.each { |address| TCPServer.new(address, port).close }
+      [LOCAL[host], host].compact.each { |address| TCPServer.new(address, port).close }
       ui_dir
     rescue Errno::EADDRINUSE
       raise ArgumentError, "port #{port} is in use by another program; close it or choose another port, for example --listen 9000"
