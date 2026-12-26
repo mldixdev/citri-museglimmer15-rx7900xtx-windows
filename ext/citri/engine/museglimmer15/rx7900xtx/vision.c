@@ -14,6 +14,7 @@
 #include <webp/demux.h>
 
 static VALUE vision_class;
+void citri_log_problems(enum ggml_log_level level, const char *text, void *data);
 
 struct vision {
     mtmd_context *ctx;
@@ -248,6 +249,7 @@ static VALUE vision_encode(VALUE self, VALUE value, VALUE bytes) {
 }
 
 void citri_init_vision(VALUE citri) {
+    mtmd_log_set(citri_log_problems, NULL);
     vision_class = rb_define_class_under(citri, "Vision", rb_cObject);
     rb_undef_alloc_func(vision_class);
     rb_define_singleton_method(vision_class, "native_open", vision_open, 6);

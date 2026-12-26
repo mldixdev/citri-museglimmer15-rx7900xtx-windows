@@ -1,4 +1,6 @@
 require 'minitest/autorun'
+require 'open3'
+require 'rbconfig'
 require 'tempfile'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx'
 
@@ -61,6 +63,21 @@ class NativeTest < Minitest::Test
       assert_raises(IOError) { view[0, 1] = 'x' }
       Citri::Engine::MuseGlimmer15::RX7900XTX::Weights.unmap_weights(mapping)
       assert_raises(IOError) { view[0, 1] }
+    end
+  end
+
+  # llama.cpp tells each step of loading a file, in thousands of lines, among
+  # which a warning is lost.
+  def test_llama_cpp_says_only_what_may_be_wrong
+    text = ->(string) { [string.bytesize].pack('Q<')+string }
+    Tempfile.create(['no-model', '.gguf'], binmode: true) do |file|
+      file.write('GGUF', [3, 0, 1].pack('L<Q<Q<'), text.call('general.architecture'), [8].pack('L<'), text.call('none'))
+      file.close
+      engine = File.expand_path('../lib/citri/engine/museglimmer15/rx7900xtx', __dir__)
+      output, = Open3.capture2e(RbConfig.ruby, '-r', engine, '-e', 'Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.open(ARGV[0]) rescue warn($!.message)', file.path)
+      assert_match(/error.*architecture/, output)
+      assert_match(/could not open vocabulary/, output)
+      refute_match(/meta data|kv +0/, output)
     end
   end
 end

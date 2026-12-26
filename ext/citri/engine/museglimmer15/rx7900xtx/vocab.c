@@ -2,6 +2,14 @@
 #undef DEPRECATED
 #include "llama.h"
 
+// llama.cpp tells each step of loading a file, in thousands of lines. Only
+// what may be wrong is printed.
+void citri_log_problems(enum ggml_log_level level, const char *text, void *data) {
+    static enum ggml_log_level line; // it may come in pieces
+    if (level != GGML_LOG_LEVEL_CONT) line = level;
+    if (line >= GGML_LOG_LEVEL_WARN) fputs(text, stderr);
+}
+
 static VALUE vocab_class;
 static void free_model(void *ptr) {
     struct llama_model **model = ptr;
@@ -105,6 +113,7 @@ static VALUE eog(VALUE self, VALUE model, VALUE token) {
 }
 
 void citri_init_vocab(VALUE citri) {
+    llama_log_set(citri_log_problems, NULL);
     VALUE mod = rb_define_module_under(citri, "Vocab");
     vocab_class = rb_define_class_under(mod, "Model", rb_cObject);
     rb_undef_alloc_func(vocab_class);
