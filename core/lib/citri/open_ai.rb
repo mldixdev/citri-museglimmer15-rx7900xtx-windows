@@ -347,7 +347,7 @@ module Citri
         lock = Mutex.new
         write = lambda do |data|
           lock.synchronize { stream.write(data) }
-        rescue Errno::EPIPE, Errno::ECONNRESET, IOError
+        rescue SystemCallError, IOError # the client is gone, for which Windows has several names
           raise Cancelled
         end
         # The chat UI abandons a stream that sends nothing for a few seconds, as

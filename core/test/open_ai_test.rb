@@ -177,14 +177,16 @@ class OpenAITest < Minitest::Test
     assert_match(/data: \[DONE\]\n\n\z/, body)
   end
 
-  def test_disconnect_raises_cancelled_inside_the_engine
+  def test_disconnect_raises_cancelled_inside_the_engine = [Errno::EPIPE, Errno::ECONNABORTED, Errno::ETIMEDOUT].each { |error| disconnect(error) }
+
+  def disconnect(error)
     engine = Engine.new(pieces: %w[a b c d])
     env = Rack::MockRequest.env_for('/v1/completions', method: 'POST', input: JSON.generate(prompt: 'x', stream: true),
                                     'CONTENT_TYPE' => 'application/json')
     _, _, body = engine.call(env)
     socket = Object.new
     writes = 0
-    socket.define_singleton_method(:write) { |data| (writes += 1) == 2 ? raise(Errno::EPIPE) : data.bytesize }
+    socket.define_singleton_method(:write) { |data| (writes += 1) == 2 ? raise(error) : data.bytesize }
     socket.define_singleton_method(:close) { }
     quiet { body.call(socket) }
     assert_equal 2, writes
