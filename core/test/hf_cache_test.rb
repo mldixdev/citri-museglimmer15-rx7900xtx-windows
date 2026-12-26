@@ -2,6 +2,8 @@ require 'minitest/autorun'
 require 'minitest/mock'
 require 'digest'
 require 'json'
+require 'openssl'
+require 'socket'
 require 'tmpdir'
 require 'webrick'
 require_relative '../lib/citri/hf_cache'
@@ -63,7 +65,7 @@ class HFCacheTest < Minitest::Test
   end
 
   # As a new process starts.
-  def forget = %i[@commits @trees @offline].each { |name| Citri::HFCache.instance_variable_set(name, nil) }
+  def forget = %i[@commits @trees @offline @trusted].each { |name| Citri::HFCache.instance_variable_set(name, nil) }
 
   def teardown
     @server.shutdown
@@ -332,5 +334,65 @@ class HFCacheTest < Minitest::Test
     path = fetch_pinned
     assert_equal DATA, File.binread(path)
     assert path.start_with?(ENV['HF_HUB_CACHE'])
+  end
+
+  # A certificate that signs itself, for 127.0.0.1, and its key.
+  def certificate
+    key = OpenSSL::PKey::EC.generate('prime256v1')
+    OpenSSL::X509::Certificate.new.then do |cert|
+      cert.version, cert.serial, cert.public_key = 2, 1, key
+      cert.subject = cert.issuer = OpenSSL::X509::Name.parse('/CN=citri test')
+      cert.not_before, cert.not_after = Time.now-60, Time.now+3600
+      make = OpenSSL::X509::ExtensionFactory.new(cert, cert)
+      cert.add_extension(make.create_extension('basicConstraints', 'CA:TRUE', true))
+      cert.add_extension(make.create_extension('subjectAltName', 'IP:127.0.0.1'))
+      [cert.sign(key, 'SHA256'), key]
+    end
+  end
+
+  # OpenSSL opens a file by its name in the PC's code page, which may lack
+  # letters of the folder's name.
+  def test_the_certificates_of_a_ruby_in_a_folder_with_any_name
+    cert, key = certificate
+    file = File.join(@dir, "\u6a21\u578b \u041f", 'cert.pem')
+    FileUtils.mkdir_p(File.dirname(file))
+    File.binwrite(file, cert.to_pem)
+    context = OpenSSL::SSL::SSLContext.new
+    context.cert, context.key = cert, key
+    listener = TCPServer.new('127.0.0.1', 0)
+    hub = OpenSSL::SSL::SSLServer.new(listener, context)
+    thread = Thread.new do
+      client = hub.accept
+      client.readpartial(4096)
+      client.write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"a\": \"b\"}")
+      client.close
+    rescue OpenSSL::SSL::SSLError
+      nil # it did not trust this one
+    end
+    ENV['HF_ENDPOINT'] = "https://127.0.0.1:#{listener.addr[1]}"
+    Citri::HFCache.stub(:certificates_file, file) { assert_equal({'a' => 'b'}, Citri::HFCache.get_json('/')) }
+  ensure
+    thread&.kill
+    listener&.close
+  end
+
+  # As curl and Git do.
+  def test_a_proxy_for_https
+    asked = []
+    proxy = TCPServer.new('127.0.0.1', 0)
+    thread = Thread.new do
+      client = proxy.accept
+      asked << client.gets
+      client.write("HTTP/1.1 403 Forbidden\r\n\r\n")
+      client.close
+    end
+    ENV['HTTPS_PROXY'] = "http://127.0.0.1:#{proxy.addr[1]}"
+    ENV['HF_ENDPOINT'] = 'https://hub.invalid'
+    error = assert_raises(IOError) { Citri::HFCache.get_json('/') }
+    assert_match(/\ACONNECT hub\.invalid:443/, asked.first)
+    assert_match(/cannot reach hub\.invalid.*403/, error.message)
+  ensure
+    thread&.kill
+    proxy&.close
   end
 end

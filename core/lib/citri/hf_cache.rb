@@ -21,8 +21,8 @@ module Citri
     Busy = Class.new(IOError)
     # What a connection that fails raises. A download goes on by itself until
     # it has failed this many times without a new byte.
-    CONNECTION = [Busy, SocketError, EOFError, Timeout::Error, OpenSSL::SSL::SSLError, Net::HTTPBadResponse, Errno::ECONNREFUSED, Errno::ECONNRESET,
-                  Errno::ECONNABORTED, Errno::ETIMEDOUT, Errno::EHOSTUNREACH, Errno::ENETUNREACH, Errno::ENETDOWN, Errno::EPIPE].freeze
+    CONNECTION = [Busy, SocketError, EOFError, Timeout::Error, OpenSSL::SSL::SSLError, Net::HTTPBadResponse, Net::ProtocolError, Errno::ECONNREFUSED,
+                  Errno::ECONNRESET, Errno::ECONNABORTED, Errno::ETIMEDOUT, Errno::EHOSTUNREACH, Errno::ENETUNREACH, Errno::ENETDOWN, Errno::EPIPE].freeze
     ATTEMPTS = 4
     # Disk space that a download leaves, for the rest of the system.
     SPARE = 10**9
@@ -181,10 +181,30 @@ module Citri
       token.empty? || uri.host != URI(endpoint).host ? {} : {'authorization' => "Bearer #{token}"}
     end
 
+    # The certificates that Ruby for Windows comes with.
+    def certificates_file = File.join(RbConfig::CONFIG['rubylibdir'], 'etc/ssl/cert.pem')
+
+    # Those that OpenSSL knows, and that file's: OpenSSL opens a file by its name
+    # in the PC's code page, which may lack letters of the folder's name.
+    def trusted
+      @trusted ||= OpenSSL::X509::Store.new.tap do |store|
+        store.set_default_paths
+        OpenSSL::X509::Certificate.load(File.binread(certificates_file)).each { |certificate| store.add_cert(certificate) } if File.file?(certificates_file)
+      end
+    end
+
+    # The address, port, name and password of the proxy for a URL, as curl and
+    # Git take them from the environment: Net::HTTP itself uses http_proxy only.
+    def proxy(uri)
+      found = uri.find_proxy or return []
+      [found.host, found.port, *[found.user, found.password].map { |part| part && URI.decode_uri_component(part) }]
+    end
+
     def request(uri, extra = {}, &stream)
       5.times do
         location = nil
-        Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == 'https') do |http|
+        # Without an address, no proxy at all.
+        Net::HTTP.start(uri.host, uri.port, *proxy(uri).values_at(0..3), use_ssl: uri.scheme == 'https', cert_store: trusted) do |http|
           http.ignore_eof = false # a body that ends early is an error
           http.request(Net::HTTP::Get.new(uri, headers(uri).merge(extra))) do |response|
             if response.is_a?(Net::HTTPRedirection)
