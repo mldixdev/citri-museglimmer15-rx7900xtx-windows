@@ -10,13 +10,15 @@ module ShortSoak
   # A server that knows the code of each conversation. The block may change the
   # answer: it gets the number of the request and whether it is the one that is
   # repeated.
-  def soak(*options)
+  def soak(*options, context: nil)
     started, count = Queue.new, 0
     server = WEBrick::HTTPServer.new(Port: 0, BindAddress: '127.0.0.1', Logger: WEBrick::Log.new(File::NULL), AccessLog: [], StartCallback: -> { started << true })
+    server.mount_proc('/props') { |_, res| res.body = JSON.generate(default_generation_settings: {n_ctx: context}) } if context
     server.mount_proc('/v1/chat/completions') do |req, res|
       text = JSON.parse(req.body)['messages'].map { |m| m['content'].to_s }.join("\n")
       answer = {text: text[/code of this task is (\S+)\./, 1].to_s, ms: 3000.0, status: 200}
       yield answer, count += 1, !text.include?('code of this task') if block_given?
+      answer[:status] = 400 if context && text.size/4 > context
       res.status = answer[:status]
       res.body = "data: #{JSON.generate(choices: [{delta: {content: answer[:text]}, finish_reason: 'stop'}], usage: {prompt_tokens: text.size/4, completion_tokens: 301},
                                         timings: {prompt_n: 10, prompt_ms: 10.0, predicted_n: 301, predicted_ms: answer[:ms], draft_n: 1500, draft_n_accepted: 200})}\n\n"
@@ -42,6 +44,16 @@ class SoakTest < Minitest::Test
     assert_match(/^ok .*no request failed/, output)
     assert_match(/^ok .*every conversation kept its code/, output)
     assert_match(/began again/, output)
+  end
+
+  # As it starts where the card has less memory free.
+  def test_a_server_with_a_smaller_context
+    output, status = soak(context: 40_000)
+    assert_equal 0, status.exitstatus, output
+    assert_match(/began again/, output)
+    output, status = soak(context: 16_384)
+    assert_equal 1, status.exitstatus, output
+    assert_match(/\A[^\n]*context of 32768 tokens[^\n]*16384\n\z/, output)
   end
 
   def test_a_server_that_becomes_slower

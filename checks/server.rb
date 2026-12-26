@@ -35,11 +35,24 @@ class Checks
   LIKELIEST = {min_p: 1.0}.freeze
   TRIES = 3..5 # their seeds
 
+  USAGE = <<~TEXT
+    Checks a running server in the ways programs use it, in a few minutes:
+
+      check.cmd [PORT, HOST:PORT or address] [--context-end]
+
+    Without an address, it is http://127.0.0.1:8080. --context-end fills the
+    context to its last token instead, for a server with one of 4,096 to 16,384
+    tokens. "check.cmd soak" keeps a server busy for an hour, and "check.cmd speed"
+    measures it; each has --help.
+  TEXT
+
   # What the command line asks for.
   def self.main(args)
+    return puts(USAGE) if (args & %w[-h --help]).any?
     options, addresses = args.partition { |arg| arg.start_with?('--') }
     abort "unknown option: #{(options - ['--context-end']).first}" unless (options - ['--context-end']).empty?
     server = ChatServer.find(addresses.first || 'http://127.0.0.1:8080')
+    puts "checking #{server.uri}"
     exit(new(server).run(*(options.empty? ? PARTS.keys-[:context_end] : [:context_end])))
   end
 

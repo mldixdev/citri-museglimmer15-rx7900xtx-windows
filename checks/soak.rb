@@ -47,7 +47,7 @@ class Soak
   def self.main(args)
     options = {minutes: 60.0, every: 5.0, tokens: 150_000, cut_after: 1.0, pid: nil}
     OptionParser.new do |o|
-      o.banner = 'Usage: ruby checks/soak.rb [http://127.0.0.1:8080] [options]'
+      o.banner = 'Usage: ruby checks/soak.rb, or check.cmd soak, [http://127.0.0.1:8080] [options]'
       o.on('--minutes N', Float, 'How long (default 60)') { |v| options[:minutes] = v }
       o.on('--every N', Float, 'Minutes between two measurements (default 5)') { |v| options[:every] = v }
       o.on('--tokens N', Integer, 'Where a conversation begins again (default 150000)') { |v| options[:tokens] = v }
@@ -55,6 +55,11 @@ class Soak
       o.on('--pid PID', Integer, "The server's process, to watch its memory (Windows)") { |v| options[:pid] = v }
     end.parse!(args)
     server = ChatServer.find(args.first || 'http://127.0.0.1:8080')
+    if (size = server.context_size)
+      abort "this takes a context of 32768 tokens, and the server has one of #{size}" if size < 32_768
+      # A turn adds up to 60,000 characters and an answer.
+      options[:tokens] = [options[:tokens], size-24_000].min
+    end
     exit(new(server, images: server.vision?, **options).run)
   rescue OptionParser::ParseError => e
     abort e.message
@@ -110,6 +115,7 @@ class Soak
   rescue StandardError => e
     @failures << "#{e.class}: #{e.message}"
     puts format('%6.1f min  a request failed: %s', minutes, @failures.last)
+    talk.tokens = @tokens # it begins again, in case that what it holds is the reason
   end
 
   # The result of a tool that the agent called: some of the project's files.

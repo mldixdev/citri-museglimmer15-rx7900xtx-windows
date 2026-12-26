@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'fileutils'
 require 'json'
 require 'tmpdir'
 require 'webrick'
@@ -9,19 +10,21 @@ class DepthTest < Minitest::Test
   # Answers with 100 tokens in 1 s and 300 in 2 s, in turn, and reads 1,000
   # tokens a second. A token is four characters.
   def setup
-    @requests = []
+    @requests, @refused = [], nil
     started = Queue.new
     @server = WEBrick::HTTPServer.new(Port: 0, BindAddress: '127.0.0.1', Logger: WEBrick::Log.new(File::NULL), AccessLog: [], StartCallback: -> { started << true })
     seen = 0
     @server.mount_proc('/v1/chat/completions') do |req, res|
       request = JSON.parse(req.body)
       @requests << request
+      raise WEBrick::HTTPStatus[500] if @requests.size == @refused
       prompt = request['messages'].sum { |m| m['content'].size } / 4
       tokens, ms = @requests.size.odd? ? [101, 1000.0] : [301, 2000.0]
       timings = {prompt_n: prompt-seen, prompt_ms: (prompt-seen).to_f, cache_n: seen, predicted_n: tokens, predicted_ms: ms, draft_n: 900, draft_n_accepted: tokens-51}
       seen = prompt
       res.body = JSON.generate(usage: {prompt_tokens: prompt, completion_tokens: tokens}, timings: timings, choices: [{message: {content: 'x'}}])
     end
+    @server.mount_proc('/props') { |_, res| res.body = JSON.generate(default_generation_settings: {n_ctx: 20_000}) }
     @thread = Thread.new { @server.start }
     started.pop
     @url = "http://127.0.0.1:#{@server.config[:Port]}"
@@ -57,6 +60,42 @@ class DepthTest < Minitest::Test
     first, second = [@requests.first, @requests.last].map { |r| r['messages'].map { |m| m['content'] } }
     assert_equal first[0], second[0]
     assert_operator second.size, :>, first.size
+  end
+
+  # The program itself, with a folder of the given characters of source code.
+  # Returns its lines, what it saved and what it said beside them.
+  def program(depths, characters)
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p("#{dir}/node_modules/highlight.js") # a folder with a file's name
+      File.write("#{dir}/a.rb", 'abcd'*(characters/4))
+      output, said = capture_io do
+        Depth.main([@url, '--depths', depths, '--text', dir, '--output', "#{dir}/out.json"])
+      rescue SystemExit => e
+        @status = e.status
+      end
+      [output.lines.drop(1).map(&:split), JSON.parse(File.read("#{dir}/out.json"))['depths'], said]
+    end
+  end
+
+  def test_depths_that_the_server_or_the_text_has_no_room_for
+    rows, saved, said = program('1000,5000,30000', 400_000)
+    assert_equal 2, rows.size
+    assert_equal [1000, 5000], saved.map { |depth| depth['wanted'] }
+    assert_match(/30000.*20000/, said)
+    rows, saved, said = program('1000,5000', 12_000)
+    assert_equal 1, rows.size
+    assert_equal 1, saved.size
+    assert_match(/5000.*--text/, said)
+  end
+
+  def test_what_was_measured_before_an_error_is_kept
+    @refused = 14
+    rows, saved, said = program('1000,2000,3000', 100_000)
+    assert_equal 2, rows.size
+    assert_equal 2, saved.size
+    assert_match(/the server answers 500/, said)
+    refute_match(/depth\.rb:\d+/, said)
+    assert_equal 1, @status
   end
 
   def test_a_text_that_is_too_short

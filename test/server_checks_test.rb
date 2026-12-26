@@ -167,8 +167,28 @@ class ServerChecksTest < Minitest::Test
   end
 
   # One line says it, not where in the program it was.
-  def test_no_server
-    port = TCPServer.open('127.0.0.1', 0) { |server| server.addr[1] }
+  # A port where nothing listens, and that no other program gets meanwhile.
+  def closed_port
+    socket = Socket.new(:INET, :STREAM)
+    socket.bind(Addrinfo.tcp('127.0.0.1', 0))
+    yield socket.local_address.ip_port
+  ensure
+    socket&.close
+  end
+
+  def test_it_says_what_it_takes_and_which_server_it_checks
+    output, status = program('--help')
+    assert_equal 0, status.exitstatus, output
+    assert_match(/8080.*--context-end/m, output)
+    server = PretendServer.new(context: 4096)
+    assert_match(/\Achecking #{server.address}\n/, program(server.address).first)
+  ensure
+    server&.stop
+  end
+
+  def test_no_server = closed_port { |port| no_server(port) }
+
+  def no_server(port)
     output, status = program(port.to_s)
     assert_equal 1, status.exitstatus
     assert_match(/\Ano server at http:\/\/127\.0\.0\.1:#{port}: .*\n\z/, output)
@@ -193,8 +213,9 @@ class ServerChecksTest < Minitest::Test
   # On Windows, Ruby takes a script's name in the console's code page, which may
   # lack letters of its folder's, and then does not find what the script
   # requires. check.cmd of the package calls this.
-  def test_all_three_in_a_folder_with_any_name
-    port = TCPServer.open('127.0.0.1', 0) { |server| server.addr[1] }
+  def test_all_three_in_a_folder_with_any_name = closed_port { |port| all_three(port) }
+
+  def all_three(port)
     Dir.mktmpdir do |tmp|
       dir = File.join(tmp, "Jos\u00e9 \u6a21\u578b")
       FileUtils.mkdir_p(dir)

@@ -83,12 +83,17 @@ class StartCmdTest < Minitest::Test
   end
 
   # Explorer runs a file inside a zip from a folder where it is alone.
-  def test_start_from_within_the_zip
+  def test_start_and_check_from_within_the_zip
+    Dir.rmdir("#{@folder}/ruby")
     FileUtils.rm(File.join(@folder, 'citri.cmd'))
-    output, status = run_cmd('start.cmd')
-    assert_match(/extract/i, output)
-    assert_includes output, @pause
-    assert_equal 1, status.exitstatus
+    %w[start.cmd check.cmd].each do |name|
+      output, status = run_cmd(name)
+      assert_match(/extract/i, output)
+      assert_includes output, @pause
+      assert_equal 1, status.exitstatus
+    end
+  ensure
+    FileUtils.mkdir("#{@folder}/ruby") # for teardown
   end
 
   def test_check_runs_the_checks_in_a_folder_with_any_name
