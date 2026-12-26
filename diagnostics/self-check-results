@@ -58,7 +58,7 @@ rows = found.map do |row|
   id, score, second = row.unpack('L<ex4e')
   JSON.generate([id, score.round(3), (score-second).round(3)])
 end
-File.write(Check::FILE, <<~KNOWN)
+File.binwrite(Check::FILE, <<~KNOWN)
   {
   "model": #{JSON.generate(Check.model_file(model))},
   "prompt_tokens": #{PROMPT},

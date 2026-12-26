@@ -86,8 +86,8 @@ if WINDOWS
     names = (sources.filter_map { |source| source[%r{.*node_modules/(.+)}, 1] } + styles).map { |path| path[%r{\A(@[^/]+/)?[^/]+}] }.uniq.sort
     names.delete('@ggml-org/llama-brand') # it has a text of its own
     lock = Digest::SHA256.hexdigest(File.binread("#{CHAT_PAGE}/package-lock.json").gsub("\r\n", "\n"))
-    File.write('packaging/chat-page-packages.txt', "# Made by rake chat_page_packages: the package-lock.json of the chat page (its\n" \
-                                                   "# SHA-256) and the npm packages whose code is in it.\n#{lock}\n#{names.join("\n")}\n")
+    File.binwrite('packaging/chat-page-packages.txt', "# Made by rake chat_page_packages: the package-lock.json of the chat page (its\n" \
+                                                      "# SHA-256) and the npm packages whose code is in it.\n#{lock}\n#{names.join("\n")}\n")
     puts "#{names.size} packages"
   end
 
