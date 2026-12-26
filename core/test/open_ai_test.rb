@@ -107,6 +107,16 @@ class OpenAITest < Minitest::Test
     assert_equal [200, 'fake'], [status, JSON.parse(body.is_a?(Array) ? body.join : body)['model']]
   end
 
+  # Some clients send every optional field, and null for those not used.
+  def test_null_is_a_field_that_is_not_there
+    optional = %i[n stream stream_options temperature top_p top_k min_p seed stop max_tokens max_completion_tokens frequency_penalty
+                  presence_penalty logprobs logit_bias response_format timings_per_token return_progress cache_prompt prompt_cache_key]
+    engine = Engine.new(pieces: %w[a b])
+    status, _, body = quiet { post(engine, '/v1/chat/completions', messages: [{role: 'user', content: 'Hi'}], **optional.to_h { |field| [field, nil] }) }
+    assert_equal 200, status, body
+    assert_equal 'ab', JSON.parse(body).dig('choices', 0, 'message', 'content')
+  end
+
   def test_stop_across_utf8_and_token_boundaries
     engine = Engine.new(pieces: ["\xe2".b, "\x82\xacST".b, 'OP and more', 'unseen'])
     _, _, body = quiet { post(engine, '/v1/chat/completions', messages: [{role: 'user', content: 'Hi'}], stop: ['STOP', 'END']) }

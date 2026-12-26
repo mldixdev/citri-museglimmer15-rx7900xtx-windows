@@ -189,7 +189,8 @@ module Citri
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  # The server has one model, so any model name selects it, as in
                  # llama-server; many clients send a fixed name.
-                 return completion(data, route == '/v1/chat/completions', env['HTTP_X_CONVERSATION_ID'])
+                 # Null is an optional field that is not there.
+                 return completion(data.compact, route == '/v1/chat/completions', env['HTTP_X_CONVERSATION_ID'])
                else return openai_error(404, 'Unknown endpoint')
                end
       return openai_error(405, 'Use GET') unless %w[GET HEAD].include?(method)
