@@ -117,12 +117,15 @@ class HFCacheTest < Minitest::Test
   end
 
   def test_no_connection
-    closed = TCPServer.open('127.0.0.1', 0) { |server| server.addr[1] }
-    ENV['HF_ENDPOINT'] = "http://127.0.0.1:#{closed}"
+    closed = Socket.new(:INET, :STREAM) # it has a port, so that no other program gets it, but does not listen
+    closed.bind(Addrinfo.tcp('127.0.0.1', 0))
+    ENV['HF_ENDPOINT'] = "http://127.0.0.1:#{closed.local_address.ip_port}"
     message = refused { fetch_pinned }
     assert_includes message, "127.0.0.1"
     assert_match(/start again/i, message)
     refute_includes message, "\n"
+  ensure
+    closed&.close
   end
 
   # A proxy's or a mirror's page, with a good answer's code.
