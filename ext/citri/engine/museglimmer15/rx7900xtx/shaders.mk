@@ -81,15 +81,15 @@ build/muse_matrix_swiglu_64_amd.spv: shaders/muse_matrix_int8.comp shaders/priva
 
 build/muse_matrix_steps_amd.spv: shaders/muse_matrix_steps.comp shaders/private_words.glsl $(RELAX) | build
 	glslc --target-env=vulkan1.3 -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_matrix_steps_tail_amd.spv: shaders/muse_matrix_steps.comp shaders/private_words.glsl $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DTOKENS=64 -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_matrix_steps_swiglu_amd.spv: shaders/muse_matrix_steps.comp shaders/private_words.glsl $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_norm.spv: shaders/muse_norm.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
@@ -107,11 +107,11 @@ build/muse_window_attention_amd.spv: shaders/muse_window_attention.comp shaders/
 
 build/muse_full_attention_amd.spv: shaders/muse_full_attention.comp shaders/muse_attention_partial.glsl $(RELAX) | build
 	glslc --target-env=vulkan1.3 -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_full_attention8_amd.spv: shaders/muse_full_attention.comp shaders/muse_attention_partial.glsl $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DWAVES=8 -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_merge_attention_amd.spv: shaders/muse_merge_attention.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
@@ -122,11 +122,11 @@ build/muse_merge_attention16_amd.spv: shaders/muse_merge_attention.comp | build
 # Those for prompt batches.
 build/muse_prompt_window_attention_amd.spv: shaders/muse_full_attention.comp shaders/muse_prompt_window.glsl shaders/muse_attention_partial.glsl $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DPROMPT -DWINDOW -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_prompt_full_attention_amd.spv: shaders/muse_full_attention.comp shaders/muse_prompt_window.glsl shaders/muse_attention_partial.glsl $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_prompt_merge_attention_amd.spv: shaders/muse_merge_attention.comp shaders/muse_prompt_window.glsl | build
 	glslc --target-env=vulkan1.3 -DPROMPT -DBATCH=12 -O $< -o $@
@@ -139,18 +139,18 @@ build/muse_prompt_attention4.spv: shaders/muse_prompt_attention.comp | build
 
 build/muse_prompt_attention4_short.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -DWAVES=4 -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_prompt_attention_full.spv: shaders/muse_prompt_attention.comp | build
 	glslc --target-env=vulkan1.3 -DFULL_CACHE -O $< -o $@
 
 build/muse_prompt_attention_full_short.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -DFULL_CACHE -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_prompt_attention_short.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_rows1.spv: shaders/muse_rows.comp | build
 	glslc --target-env=vulkan1.3 -DTOKENS=1 -O $< -o $@
@@ -198,25 +198,25 @@ build/muse_selector.spv: shaders/muse_selector.comp | build
 
 build/muse_verify_f16.spv: shaders/muse_verify_f16.comp $(RELAX) | build
 	glslc --target-env=vulkan1.3 -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_verify_int8.spv: shaders/muse_verify_int8.comp shaders/private_words.glsl $(RELAX) | build
 	glslc --target-env=vulkan1.3 -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 # muse_verify_int8 and muse_verify_swiglu on AMD's Windows driver.
 build/muse_verify_int8_amd.spv: shaders/muse_verify_steps.comp $(RELAX) | build
 	glslc --target-env=vulkan1.3 -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 # The drafter's output head: the target's weights, at the drafter's binding 6.
 build/muse_verify_int8_head.spv: shaders/muse_verify_steps.comp $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DWEIGHTS_BINDING=6 -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_verify_swiglu_amd.spv: shaders/muse_verify_steps.comp $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/muse_verify_rows2.spv: shaders/muse_verify_rows.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/tile_dot.glsl | build
 	glslc --target-env=vulkan1.3 -DTOKENS=2 -O $< -o $@
@@ -238,7 +238,7 @@ build/muse_verify_rows_swiglu8.spv: shaders/muse_verify_rows.comp shaders/compac
 
 build/muse_verify_swiglu.spv: shaders/muse_verify_int8.comp shaders/private_words.glsl $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@.strict
-	$(RUBY) $(RELAX) $@.strict $@
+	"$(RUBY)" $(RELAX) $@.strict $@
 
 build/prepare.spv: shaders/prepare.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@

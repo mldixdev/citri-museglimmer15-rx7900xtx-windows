@@ -25,15 +25,21 @@ if WINDOWS
   task release_native: :submodule do
     # Messages and assertions name source files.
     unnamed = %("-ffile-prefix-map=#{Dir.pwd}=." "-ffile-prefix-map=#{mingw}=mingw")
-    sh 'cmake', '-S', 'ext/citri/engine/museglimmer15/rx7900xtx', '-B', RELEASE_NATIVE, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+    # Nothing that an earlier run found: it may have been another PC's Vulkan SDK.
+    sh 'cmake', '--fresh', '-S', 'ext/citri/engine/museglimmer15/rx7900xtx', '-B', RELEASE_NATIVE, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
        "-DRUBY_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyhdrdir')}",
        "-DRUBY_ARCH_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyarchhdrdir')}",
        "-DRUBY_DLEXT=#{RbConfig::CONFIG.fetch('DLEXT')}",
        "-DRUBY_LIBRARY=#{File.join(RbConfig::CONFIG.fetch('libdir'), RbConfig::CONFIG.fetch('LIBRUBY'))}",
        '-DGGML_NATIVE=OFF', '-DGGML_AVX=ON', '-DGGML_AVX2=ON', '-DGGML_FMA=ON', '-DGGML_F16C=ON', '-DGGML_BMI2=ON',
        "-DCMAKE_C_FLAGS=#{unnamed}", "-DCMAKE_CXX_FLAGS=#{unnamed}",
-       # FindOpenMP picks libgomp's import library, which -static does not replace.
-       '-DCMAKE_MODULE_LINKER_FLAGS=-static -s', "-DOpenMP_gomp_LIBRARY=#{mingw}/lib/libgomp.a"
+       # The pinned tools', even if this PC has a Vulkan SDK.
+       "-DVulkan_INCLUDE_DIR=#{mingw}/include", "-DVulkan_LIBRARY=#{mingw}/lib/libvulkan-1.dll.a", "-DVulkan_GLSLC_EXECUTABLE=#{mingw}/bin/glslc.exe",
+       # FindOpenMP picks libgomp's import library, which -static does not replace,
+       # and no library at all from a folder with spaces.
+       *%w[C CXX].flat_map { |language| ["-DOpenMP_#{language}_FLAGS=-fopenmp", "-DOpenMP_#{language}_LIB_NAMES=gomp;mingwthrd"] },
+       "-DOpenMP_gomp_LIBRARY=#{mingw}/lib/libgomp.a", "-DOpenMP_mingwthrd_LIBRARY=#{mingw}/lib/libmingwthrd.a",
+       '-DCMAKE_MODULE_LINKER_FLAGS=-static -s'
     sh 'cmake', '--build', RELEASE_NATIVE, '--parallel', JOBS, '--target', File.basename(EXTENSION, '.*')
     # Windows and the graphics driver have these. Ruby's DLL is next to ruby.exe.
     system_dlls = /\A(api-ms-win-.*|kernel32|advapi32|user32|ws2_32|bcrypt|ole32|shell32|pdh|vulkan-1)\.dll\z/
