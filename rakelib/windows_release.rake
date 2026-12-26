@@ -145,6 +145,7 @@ if WINDOWS
       'winpthreads' => "#{licenses}/winpthreads/COPYING", 'libwebp' => "#{licenses}/libwebp/COPYING",
       'rubyinstaller' => "#{RbConfig::TOPDIR}/LICENSE.txt",
       'rack' => gem.('rack-[0-9]*/MIT-LICENSE'), 'rackup' => gem.('rackup-*/license.md'), 'webrick' => gem.('webrick-*/LICENSE.txt'),
+      'base64' => gem.('base64-*/LICENSE.txt'),
       'openssl' => Dir["#{licenses}/openssl/*"].fetch(0), 'libffi' => Dir["#{licenses}/libffi/*"].fetch(0), 'zlib' => Dir["#{licenses}/zlib/*"].fetch(0),
       'gmp-LGPL3' => "#{mingw}/../usr/share/licenses/libargp/COPYING.LESSERv3"
     }.each { |name, files| File.binwrite("#{dir}/#{name}.txt", Array(files).map { |file| File.binread(file) }.join("\n\n")) }

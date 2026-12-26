@@ -6,7 +6,7 @@
 #
 # What it adds to GitHub's machine is pinned: these actions by commit, and the
 # tools by SHA-256 in packaging/toolchain.txt. packaging/build.ps1 does the same
-# on any PC. Started by hand, it only builds and checks.
+# on any PC. Started by hand for a branch, it only builds and checks.
 name: Release
 
 on:

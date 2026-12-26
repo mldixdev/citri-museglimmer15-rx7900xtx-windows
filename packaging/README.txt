@@ -59,7 +59,9 @@ IF SOMETHING FAILS
   browsers with video and other models.
 - Slower than the README says: the same, or another graphics driver.
 - To see whether a running server does what programs need, in a few minutes,
-  double-click check.cmd.
+  double-click check.cmd. From a console, .\check.cmd 9000 takes another port,
+  .\check.cmd soak keeps the server busy for an hour, and .\check.cmd speed
+  --text FOLDER measures it with a folder of source code.
 
 When you report a problem, include the text of the window, this file's version,
 the version of Adrenalin and the options you used.

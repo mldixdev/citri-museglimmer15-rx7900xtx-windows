@@ -12,4 +12,4 @@ GitHub built this zip from the source at this tag. To check yours:
 gh attestation verify citri-museglimmer15-windows-x64.zip --repo mldixdev/citri-museglimmer15-rx7900xtx-windows
 ```
 
-or compare `Get-FileHash citri-museglimmer15-windows-x64.zip` with the `.sha256` file.
+or compare what PowerShell's `Get-FileHash citri-museglimmer15-windows-x64.zip` says with the `.sha256` file.

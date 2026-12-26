@@ -35,7 +35,7 @@ The code also accepts an RX 7900 XT with a smaller context, but nobody has tried
 
 The model goes into the Hugging Face cache, `%USERPROFILE%\.cache\huggingface`, where other programs find it too. To use another disk, run `setx HF_HOME D:\huggingface` in a console before the first start, and open a new one.
 
-To check that a zip was built by GitHub from this source, with [GitHub's command-line tool](https://cli.github.com): `gh attestation verify citri-museglimmer15-windows-x64.zip --repo mldixdev/citri-museglimmer15-rx7900xtx-windows`. Without it, compare `Get-FileHash citri-museglimmer15-windows-x64.zip` with the `.sha256` file in Releases.
+To check that a zip was built by GitHub from this source, with [GitHub's command-line tool](https://cli.github.com) and an account there: `gh attestation verify citri-museglimmer15-windows-x64.zip --repo mldixdev/citri-museglimmer15-rx7900xtx-windows`. Without it, compare what PowerShell's `Get-FileHash citri-museglimmer15-windows-x64.zip` says with the `.sha256` file in Releases.
 
 ## Use it from other programs
 
@@ -73,6 +73,8 @@ To try a running server the way programs use it, for some minutes or for an hour
 .\check.cmd
 .\check.cmd soak
 ```
+
+Both take the server's port, if it is not 8080: `.\check.cmd 9000`.
 
 ## How it was measured
 

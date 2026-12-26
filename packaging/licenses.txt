@@ -43,7 +43,7 @@ ruby
                                                  libyaml.txt, zlib.txt
   The gems rack and rackup (MIT), and webrick
   and base64 (BSD 2-clause)                      rack.txt, rackup.txt,
-                                                 webrick.txt
+                                                 webrick.txt, base64.txt
   ruby\bin\ruby_builtin_dlls\libgmp-10.dll is
   the GMP library (LGPL 3). You may put another
   build of it in its place. Its source and how
