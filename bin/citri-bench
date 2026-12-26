@@ -139,7 +139,7 @@ else
   # The rounds and their times, which the server's timings do not carry.
   rounds = nil
   Muse::MuseDFlash.singleton_class.prepend(Module.new do
-    define_method(:decode) { |*args, &emit| rounds = super(*args, &emit) }
+    define_method(:decode) { |*args, **options, &emit| rounds = super(*args, **options, &emit) }
   end)
   # One checkpoint, at the prompt's end, to decode from again: others would
   # only slow prefill.
@@ -184,6 +184,7 @@ else
     rounds.first.last.each_key { |step| lines << '%.3f ms/round %s' % [rounds.sum { |r| r.last[step] }*1000/count, step] }
   end
   lines.each { |line| warn line }
+  $stderr.reopen(terminal) # Windows does not read the log while it is open
   File.foreach(base+'.log', mode: 'rb') { |line| puts line if line.match?(/^(draft|verify \d+) GPU /) } if base
   puts lines if base
 end
