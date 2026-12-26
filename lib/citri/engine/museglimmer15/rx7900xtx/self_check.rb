@@ -40,15 +40,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       return warn("citri: the graphics card is not checked: that takes a context of #{needed.to_s.sub(/(?=\d{3}\z)/, ',')} tokens") if context < needed
       warn "citri: checking what the graphics card computes#{', once for each driver' unless wanted}"
       begin
-        found = yield.map { |row| row.unpack('L<ex4e') }.map { |id, score, second| [id, score, score-second] }
-        difference = compare(found, rows, tolerance, MusePromptCache::CHECKED)
+        difference = compare(yield.map { |row| read(row) }, rows, tolerance, MusePromptCache::CHECKED)
       rescue Failure => e
         raise "the graphics card does not compute what it should: #{e.message} (#{key}). The model's answers would be wrong. #{advice(model)}"
-      rescue RuntimeError => e # from Vulkan
-        raise "the graphics card failed while it was checked: #{e.message} (#{key}). #{advice(model)}"
+      rescue StandardError => e # from Vulkan, or a bug
+        warn e.full_message(highlight: false) unless e.is_a?(RuntimeError)
+        raise "the graphics card could not be checked: #{e.message} (#{key}). #{advice(model)}"
       end
       warn format('citri: it computes what it should (scores differ by %.3f on average)', difference)
       record(key)
+    end
+
+    # What the card wrote for a position, as in rows. There is no lead where the
+    # server never needs a second token: for temperature 0 and a top-k of 1.
+    def read(row)
+      id, score, second = row.unpack(row.bytesize < 16 ? 'L<e' : 'L<ex4e')
+      [id, score, second && score-second]
     end
 
     def advice(model)
@@ -66,7 +73,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def compare(found, expected, tolerance, ways)
       count = expected.size
       raise Failure, "#{found.size} results instead of #{count}" unless found.size == count
-      wrong = found.index { |_, *numbers| !numbers.all?(&:finite?) }
+      wrong = found.index { |_, *numbers| !numbers.compact.all?(&:finite?) }
       raise Failure, "the scores at position #{wrong+1} of #{count} are no numbers" if wrong
       pairs = found.zip(expected)
       ways.flat_map { |way| [way]*way.first }.zip(pairs).group_by(&:first).each { |way, all| compare_way(way, all.map(&:last), tolerance) }
@@ -80,7 +87,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         (id, *), (right, *) = others.max_by { |_, (*, lead)| lead }
         raise Failure, "another token comes first at #{others.size} of the #{pairs.size} positions computed #{way} (#{id} instead of #{right})"
       end
-      [['scores', mean(pairs, 1), tolerance[:score]], ['leads over the second token', mean(same, 2), tolerance[:second]]].each do |what, difference, most|
+      [['scores', mean(pairs, 1), tolerance[:score]], ['leads over the second token', mean(same.select { |(*, lead), _| lead }, 2), tolerance[:second]]].each do |what, difference, most|
         raise Failure, format('%s differ by %.3f on average, more than %.3f, at the positions computed %s', what, difference, most, way) if difference > most
       end
     end

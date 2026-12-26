@@ -156,6 +156,25 @@ class SelfCheckTest < Minitest::Test
     end
   end
 
+  # With temperature 0 or a top-k of 1 there is no second candidate.
+  def test_a_server_with_a_single_candidate
+    in_new_profile do
+      rows = Check.rows.map { |id, score, _| [id, score].pack('L<e') }
+      run = ->(key, found) { capture_io { Check.stub(:knows?, true) { Check.stub(:damaged?, false) { Check.run(nil, key, 'model.gguf', 262_144) { found } } } } }
+      assert_match(/computes what it should/, run.call('driver 1', rows).last)
+      wrong = rows.map { |row| [7, row.unpack1('@4e')].pack('L<e') }
+      assert_match(/another token comes first/, assert_raises(RuntimeError) { run.call('driver 2', wrong) }.message)
+    end
+  end
+
+  # There is always a way to start.
+  def test_any_other_error_says_how_to_go_on_without_it
+    in_new_profile do
+      error = assert_raises(RuntimeError) { run_check(error: ArgumentError.new('x outside of string')) }
+      assert_match(/x outside of string.*--disable-self-check/, error.message)
+    end
+  end
+
   def test_a_record_that_cannot_be_kept_or_read_is_no_error
     in_new_profile do |dir|
       File.write(File.join(dir, 'citri-museglimmer15-windows'), 'a file where the directory should be')

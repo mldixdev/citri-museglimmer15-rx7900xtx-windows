@@ -54,10 +54,7 @@ abort "#{ids.size} tokens instead of #{PROMPT+VERIFIED}" unless ids.size == PROM
 found, again = Array.new(2) { cache.check_rows(ids, PROMPT) }
 abort 'The card gave two results for the same text' unless found == again
 engine.close
-rows = found.map do |row|
-  id, score, second = row.unpack('L<ex4e')
-  JSON.generate([id, score.round(3), (score-second).round(3)])
-end
+rows = found.map { |row| Check.read(row) }.map { |id, score, lead| JSON.generate([id, score.round(3), lead.round(3)]) }
 File.binwrite(Check::FILE, <<~KNOWN)
   {
   "model": #{JSON.generate(Check.model_file(model))},
