@@ -66,6 +66,15 @@ module Citri
       raise ArgumentError, "port #{port} is in use by another program; close it or choose another port, for example --listen 9000"
     rescue Errno::EACCES
       raise ArgumentError, "Windows keeps port #{port} for itself; choose another one, for example --listen 9000"
+    rescue SocketError, Errno::EADDRNOTAVAIL => e
+      raise ArgumentError, "cannot listen on #{host}:#{port}: #{e.message.scrub.strip}"
+    end
+
+    # Where this PC finds the chat. Windows does not connect to the addresses
+    # that stand for all of its own.
+    def self.url(host, port)
+      host = {'0.0.0.0' => '127.0.0.1', '::' => '::1'}.fetch(host, host)
+      "http://#{host.include?(':') ? "[#{host}]" : host}:#{port}/"
     end
 
     # In the default browser.
@@ -77,7 +86,6 @@ module Citri
 
     def self.run(engine, host: '127.0.0.1', port: 8080, open: false)
       app = app(engine, host: host)
-      url_host = host.include?(':') ? "[#{host}]" : host
       # WEBrick's own listener sets SO_REUSEADDR. On Windows, that binds a port
       # that another program already serves, and the other program keeps
       # receiving the requests. TCPServer.new fails with EADDRINUSE instead.
@@ -85,9 +93,8 @@ module Citri
       Rackup::Handler::WEBrick.run(app, Host: host, Port: port, AccessLog: [], DoNotListen: exclusive) do |server|
         server.listeners << TCPServer.new(host, port) if exclusive
         %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
-        url = "http://#{url_host}:#{port}/"
-        warn "Citri chat UI at #{url}"
-        show(url) if open
+        warn "Citri chat UI at #{url(host, port)}"
+        show(url(host, port)) if open
       end
     end
   end

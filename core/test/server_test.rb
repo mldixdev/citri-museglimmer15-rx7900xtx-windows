@@ -22,6 +22,11 @@ class ServerTest < Minitest::Test
     busy&.close
   end
 
+  def test_the_address_of_the_chat
+    assert_equal %w[http://127.0.0.1:8080/ http://127.0.0.1:9000/ http://[::1]:9000/ http://[fe80::1]:9000/ http://nas:9000/],
+                 [['127.0.0.1', 8080], ['0.0.0.0', 9000], ['::', 9000], ['fe80::1', 9000], ['nas', 9000]].map { |host, port| Citri::Server.url(host, port) }
+  end
+
   def test_open_shows_the_chat_when_the_server_answers
     opened = []
     port = TCPServer.open('127.0.0.1', 0) { |probe| probe.addr[1] }

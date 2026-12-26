@@ -45,6 +45,15 @@ class LauncherTest < Minitest::Test
     busy&.close
   end
 
+  def test_an_address_that_is_not_there
+    %w[nohost.invalid:18200 192.0.2.1:18200].each do |address|
+      status, error = run_citri('--listen', address)
+      assert_equal 1, status
+      assert_match(/\Acitri: cannot listen on #{Regexp.escape(address)}: [^\n]+\n\z/, error)
+      refute Engine.made
+    end
+  end
+
   def test_what_the_engine_or_the_system_refuses_comes_without_a_backtrace
     [RuntimeError.new('GPU memory is full'), IOError.new('the disk is full'), Errno::EACCES.new('model.gguf')].each do |problem|
       assert_equal [1, "citri: #{problem.message}\n"], run_citri(problem: problem)
