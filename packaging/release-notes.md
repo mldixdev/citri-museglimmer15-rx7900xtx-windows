@@ -1,4 +1,4 @@
-Meta's Muse Glimmer 1.5 30B on one Radeon RX 7900 XTX with Windows 11: it writes 136 to 180 tokens a second with 2,000 to 178,000 tokens in the context, and reads 1,096 to 1,670.
+Meta's Muse Glimmer 1.5 30B on one Radeon RX 7900 XTX with Windows 11: it writes 131 to 180 tokens a second with 2,000 to 178,000 tokens in the context, and reads 1,096 to 1,670.
 
 An unofficial port of [Citri](https://github.com/kazuho/citri), by Kazuho Oku. Everyone whose work is in it: [CREDITS.md](https://github.com/mldixdev/citri-museglimmer15-rx7900xtx-windows/blob/main/CREDITS.md).
 

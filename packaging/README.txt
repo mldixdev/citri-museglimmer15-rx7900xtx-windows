@@ -14,7 +14,9 @@ WHAT YOU NEED
 - Windows 11 (x64) and a CPU with AVX2.
 - A Radeon RX 7900 XTX with AMD Software: Adrenalin Edition, and Resizable BAR
   (Smart Access Memory) on. Tested with Adrenalin 26.11.2 only.
-- 21 GB of disk space, and 17.5 GB of the card's memory free.
+- 21 GB of disk space, and 17.5 GB of the card's memory free, as Task Manager
+  shows it.
+- It was tested on a PC with 64 GB of memory only.
 
 FIRST START
 
@@ -37,13 +39,13 @@ before the first start, with a folder of yours, and open a new one:
 
 FOR OTHER PROGRAMS
 
-The server answers only this PC. Its OpenAI-compatible address is
-http://127.0.0.1:8080/v1, with any key. From a console, citri.cmd takes the
-options:
+The server listens only to this PC. Its OpenAI-compatible address is
+http://127.0.0.1:8080/v1, with any key. From a console in this folder,
+citri.cmd takes the options:
 
-  citri.cmd --help
-  citri.cmd --listen 9000 --context-size 524288
-  citri.cmd --listen --cache-sessions 8 --cache-size 12288
+  .\citri.cmd --help
+  .\citri.cmd --listen 9000 --context-size 524288
+  .\citri.cmd --listen --cache-sessions 8 --cache-size 12288
 
 The context is 262,144 tokens unless you choose another; 524,288 is the most
 that was tested. With an agent, more cached sessions keep the main
@@ -52,12 +54,12 @@ conversation while a subagent works.
 IF SOMETHING FAILS
 
 - "port 8080 is in use": another program has it, llama.cpp's server for one.
-  Close it, or start with: start.cmd --listen 9000
+  Close it, or start from a console with: .\start.cmd --listen 9000
 - "GPU memory is full" or a smaller context than asked for: close games,
   browsers with video and other models.
 - Slower than the README says: the same, or another graphics driver.
-- To see whether a running server does what programs need, in a few minutes:
-  ruby\bin\ruby.exe engine\checks\server.rb http://127.0.0.1:8080
+- To see whether a running server does what programs need, in a few minutes,
+  double-click check.cmd.
 
 When you report a problem, include the text of the window, this file's version,
 the version of Adrenalin and the options you used.
