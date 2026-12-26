@@ -14,7 +14,7 @@ WHAT YOU NEED
 - Windows 11 (x64) and a CPU with AVX2.
 - A Radeon RX 7900 XTX with AMD Software: Adrenalin Edition, and Resizable BAR
   (Smart Access Memory) on. Tested with Adrenalin 26.11.2 only.
-- 20 GB of disk space, and 17.5 GB of the card's memory free.
+- 21 GB of disk space, and 17.5 GB of the card's memory free.
 
 FIRST START
 
@@ -24,7 +24,7 @@ FIRST START
    Windows blocks the program, because it is not signed; there is no way
    around it but turning that off, which cannot be undone in every version
    of Windows.
-3. The first start downloads the model, 19.3 GB. If it is interrupted, start
+3. The first start downloads the model, 19.2 GB. If it is interrupted, start
    again: it goes on from there.
 4. The chat opens in the browser at http://127.0.0.1:8080/. To stop the
    server, press Ctrl+C in its window or close it.
@@ -56,12 +56,15 @@ IF SOMETHING FAILS
 - "GPU memory is full" or a smaller context than asked for: close games,
   browsers with video and other models.
 - Slower than the README says: the same, or another graphics driver.
+- To see whether a running server does what programs need, in a few minutes:
+  ruby\bin\ruby.exe engine\checks\server.rb http://127.0.0.1:8080
 
 When you report a problem, include the text of the window, this file's version,
 the version of Adrenalin and the options you used.
 
-LICENSES
+CREDITS AND LICENSES
 
-Citri and this port are under the MIT license. licenses\ has it, with those of
-everything else in this package. The model's files are not part of it; Meta
-publishes them under the Apache 2.0 license.
+CREDITS.txt names everyone whose work is in this package. Citri and this port
+are under the MIT license; licenses\ has it, with those of everything else.
+The model's files are not part of the package: Meta publishes them under the
+Apache 2.0 license.

@@ -1,5 +1,7 @@
 # Citri
 
+> This folder is [Citri's core](https://github.com/kazuho/citri) 0.1.5, by Kazuho Oku, with the changes for Windows. The rest of this page is the original's. Here the core comes with the engine: see [the README of this repository](../README.md).
+
 Citri is a runtime for a collection of inference engines, each running one model family on one kind of hardware, for long contexts and agentic work on a single machine. Engines are distributed as RubyGems. Installing one brings in this gem, which provides the `citri` command and an OpenAI-compatible server with a chat UI.
 
 | Engine | Hardware | Install |
