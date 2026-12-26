@@ -1,7 +1,7 @@
 What is in this package, and the license of each part. CREDITS.txt, one folder
 up, says who made what.
 
-start.cmd, citri.cmd, core, engine
+start.cmd, citri.cmd, check.cmd, core, engine
   Citri and its Windows port (MIT)               citri.txt, citri-core.txt
   The drafts that branch are adapted from
   Enigma LABZ's patch (MIT)                      enigma-labz.txt
@@ -9,10 +9,8 @@ start.cmd, citri.cmd, core, engine
 
 engine\build\citri-native
   llama.cpp and ggml (MIT)                       llama.cpp.txt
-  with JSON for Modern C++ (MIT), Wuffs (MIT
-  and Apache 2.0), llamafile's matrix code
-  (MIT) and xxHash (BSD 2-clause)                json.hpp.txt, wuffs.txt,
-                                                 llamafile.txt, hash.txt
+  with Wuffs (MIT and Apache 2.0) and
+  llamafile's matrix code (MIT)                  wuffs.txt, llamafile.txt
   Shaderc, SPIRV-Tools and glslang (Apache 2.0,
   BSD and others)                                shaderc.txt
   Vulkan's C++ headers (Apache 2.0 and MIT)      vulkan-headers.txt
@@ -26,7 +24,9 @@ engine\build\citri-native
 
 core\build\citri-ui, the chat page
   llama.cpp's chat page (MIT)                    chat-page.txt
-  Its copy of nerdamer-prime (MIT)               nerdamer-prime.txt
+  Its copies of nerdamer-prime (MIT),
+  decimal.js (MIT) and big-integer (public
+  domain)                                        nerdamer-prime.txt
   The npm packages whose code is in it           chat-page-packages.txt
   The fonts Llama Sans and Llama Mono (OFL 1.1)  llama-fonts-OFL.txt
   The llama logos, unchanged but for their
@@ -41,8 +41,8 @@ ruby
   OpenSSL (Apache 2.0), libffi (MIT), libyaml
   (MIT) and zlib (zlib's own)                    openssl.txt, libffi.txt,
                                                  libyaml.txt, zlib.txt
-  The gems rack and rackup (MIT) and webrick
-  (BSD 2-clause)                                 rack.txt, rackup.txt,
+  The gems rack and rackup (MIT), and webrick
+  and base64 (BSD 2-clause)                      rack.txt, rackup.txt,
                                                  webrick.txt
   ruby\bin\ruby_builtin_dlls\libgmp-10.dll is
   the GMP library (LGPL 3). You may put another

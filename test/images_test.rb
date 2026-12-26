@@ -252,8 +252,8 @@ class ImageDecodingTest < Minitest::Test
     rgb.unpack('C*').each_slice(3).to_a
   end
 
-  # The same two pixels in PNG and in lossless WebP, which DeepSeek Harness
-  # sends for large screenshots with an alpha channel.
+  # The same two pixels in PNG and in lossless WebP, which some clients send
+  # for large screenshots with an alpha channel.
   def test_png_and_webp_give_the_files_pixels
     ['iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGPkEpHbFyACAAQUAWC668JZAAAAAElFTkSuQmCC',
      'UklGRiIAAABXRUJQVlA4TBYAAAAvAQAAAA9wCqgr+J7CY/6DBxWI6H8A'].each do |file|

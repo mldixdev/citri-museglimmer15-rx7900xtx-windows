@@ -80,7 +80,7 @@ if WINDOWS
     # Windows' own tar writes zip archives.
     zip = "#{RELEASE_NAME}.zip"
     sh File.join(ENV.fetch('SystemRoot', 'C:/Windows'), 'System32', 'tar.exe'), '-a', '-c', '-f', "build/release/#{zip}", '-C', 'build/release', RELEASE_NAME
-    File.write("build/release/#{zip}.sha256", "#{Digest::SHA256.file("build/release/#{zip}").hexdigest}  #{zip}\n")
+    File.binwrite("build/release/#{zip}.sha256", "#{Digest::SHA256.file("build/release/#{zip}").hexdigest}  #{zip}\n")
   end
 
   desc 'List the npm packages of the chat page anew, for its licenses, after the submodule changes'
@@ -132,11 +132,11 @@ if WINDOWS
     brand = "#{CHAT_PAGE}/node_modules/@ggml-org/llama-brand"
     {
       'citri' => 'LICENSE', 'citri-core' => 'core/LICENSE', 'strata' => 'benchmarks/strata/LICENSE',
-      'llama.cpp' => "#{LLAMA_SRC}/LICENSE", 'json.hpp' => "#{LLAMA_SRC}/licenses/LICENSE-jsonhpp",
+      'llama.cpp' => "#{LLAMA_SRC}/LICENSE",
       'shaderc' => "#{LLAMA_SRC}/licenses/LICENSE-shaderc", 'wuffs' => "#{LLAMA_SRC}/vendor/wuffs/LICENSE",
-      'hash' => %w[xxhash/LICENSE rotate-bits/LICENSE.md].map { |file| "#{LLAMA_SRC}/vendor/hash/#{file}" },
       'vulkan-headers' => "#{licenses}/vulkan-headers/LICENSE", 'mingw-w64-runtime' => "#{licenses}/crt/COPYING.MinGW-w64-runtime.txt",
-      'chat-page' => "#{LLAMA_SRC}/ui/apps/chat/LICENSE", 'nerdamer-prime' => "#{LLAMA_SRC}/ui/apps/chat/src/lib/vendors/nerdamer-prime/LICENSE",
+      'chat-page' => "#{LLAMA_SRC}/ui/apps/chat/LICENSE",
+      'nerdamer-prime' => %w[nerdamer-prime/LICENSE decimal.js/LICENCE.md big-integer/LICENSE].map { |file| "#{LLAMA_SRC}/ui/apps/chat/src/lib/vendors/#{file}" },
       'llama-fonts-OFL' => "#{LLAMA_SRC}/ui/lib/ui/src/lib/assets/fonts/OFL.txt",
       'llama-brand' => %w[LICENSE BRAND-USAGE.md].map { |file| "#{brand}/#{file}" },
       'gcc-GPL3' => "#{licenses}/libgcc/COPYING3", 'gcc-runtime-exception' => "#{licenses}/libgcc/COPYING.RUNTIME",
