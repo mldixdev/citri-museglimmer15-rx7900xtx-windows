@@ -4,6 +4,7 @@ require 'minitest/mock'
 require 'open3'
 require 'rbconfig'
 require 'socket'
+require 'timeout'
 require 'tmpdir'
 require_relative '../lib/citri/launcher'
 
@@ -26,7 +27,7 @@ class LauncherTest < Minitest::Test
     Engine.made, Engine.problem = false, problem
     status = 0
     _, error = capture_io do
-      Citri::Launcher.stub(:load_engine, Engine) { Citri::Launcher.main(['-e', 'Fake', *argv]) }
+      Citri::Launcher.stub(:load_engine, Engine) { Timeout.timeout(30) { Citri::Launcher.main(['-e', 'Fake', *argv]) } }
     rescue SystemExit => e
       status = e.status
     end
@@ -40,6 +41,18 @@ class LauncherTest < Minitest::Test
     status, error = run_citri('--listen', port.to_s)
     assert_equal 1, status
     assert_equal "citri: port #{port} is in use by another program; close it or choose another port, for example --listen 9000\n", error
+    refute Engine.made
+  ensure
+    busy&.close
+  end
+
+  # Windows gives a program the port at all addresses of the PC also when another
+  # program has it at one, and the browser would open that one's page.
+  def test_a_port_that_is_busy_at_this_pcs_own_address
+    busy = TCPServer.new('127.0.0.1', 0)
+    status, error = run_citri('--listen', "0.0.0.0:#{busy.addr[1]}")
+    assert_equal 1, status
+    assert_match(/\Acitri: port \d+ is in use by another program/, error)
     refute Engine.made
   ensure
     busy&.close

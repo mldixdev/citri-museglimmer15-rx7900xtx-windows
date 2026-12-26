@@ -58,9 +58,14 @@ module Citri
       end
     end
 
-    # What would keep the server from starting, before an engine loads.
+    # Where this PC finds what listens at all of its addresses.
+    LOCAL = {'0.0.0.0' => '127.0.0.1', '::' => '::1'}.freeze
+
+    # What would keep the server from starting, before an engine loads. Windows
+    # gives a program all addresses also when another one has the port at one of
+    # them, and that one would answer the browser.
     def self.check(host, port)
-      TCPServer.new(host, port).close
+      [host, LOCAL[host]].compact.each { |address| TCPServer.new(address, port).close }
       ui_dir
     rescue Errno::EADDRINUSE
       raise ArgumentError, "port #{port} is in use by another program; close it or choose another port, for example --listen 9000"
@@ -70,10 +75,15 @@ module Citri
       raise ArgumentError, "cannot listen on #{host}:#{port}: #{e.message.scrub.strip}"
     end
 
+    # What to know about a server that others can reach.
+    def self.warning(host, port)
+      "port #{port} is open to other devices, as far as Windows' firewall lets them in, and there is no password" unless loopback?(host)
+    end
+
     # Where this PC finds the chat. Windows does not connect to the addresses
     # that stand for all of its own.
     def self.url(host, port)
-      host = {'0.0.0.0' => '127.0.0.1', '::' => '::1'}.fetch(host, host)
+      host = LOCAL.fetch(host, host)
       "http://#{host.include?(':') ? "[#{host}]" : host}:#{port}/"
     end
 
@@ -94,6 +104,7 @@ module Citri
         server.listeners << TCPServer.new(host, port) if exclusive
         %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
         warn "Citri chat UI at #{url(host, port)}"
+        (text = warning(host, port)) && warn("citri: #{text}")
         show(url(host, port)) if open
       end
     end
