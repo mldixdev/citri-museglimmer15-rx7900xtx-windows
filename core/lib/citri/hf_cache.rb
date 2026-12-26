@@ -24,6 +24,9 @@ module Citri
     CONNECTION = [Busy, SocketError, EOFError, Timeout::Error, OpenSSL::SSL::SSLError, Net::HTTPBadResponse, Net::ProtocolError, Errno::ECONNREFUSED,
                   Errno::ECONNRESET, Errno::ECONNABORTED, Errno::ETIMEDOUT, Errno::EHOSTUNREACH, Errno::ENETUNREACH, Errno::ENETDOWN, Errno::EPIPE].freeze
     ATTEMPTS = 4
+    # A proxy as curl and Git take it: its scheme, a name and password, address
+    # and port.
+    PROXY = %r{\A(?:(\w+)://)?(?:([^:]*)(?::(.*))?@)?(\[[^\[\]]+\]|[^\[\]:/@\s]+)(?::(\d+))?/?\z}
     # Disk space that a download leaves, for the rest of the system.
     SPARE = 10**9
 
@@ -31,8 +34,9 @@ module Citri
 
     # A mirror, named as llama.cpp names it (MODEL_ENDPOINT, else HF_ENDPOINT).
     def endpoint
-      url = [ENV['MODEL_ENDPOINT'], ENV['HF_ENDPOINT']].find { |v| v.to_s != '' } || 'https://huggingface.co'
-      url.chomp('/') + '/'
+      name = %w[MODEL_ENDPOINT HF_ENDPOINT].find { |key| ENV[key].to_s != '' } or return 'https://huggingface.co/'
+      raise IOError, "#{name} is no address: it has to look like https://huggingface.co" unless ENV[name].match?(%r{\Ahttps?://[^\s/]\S*\z}i)
+      ENV[name].chomp('/') + '/'
     end
 
     def root
@@ -193,18 +197,24 @@ module Citri
       end
     end
 
-    # The address, port, name and password of the proxy for a URL, as curl and
-    # Git take them from the environment: Net::HTTP itself uses http_proxy only.
+    # The address, port, name and password of the proxy for a URL, or nothing.
+    # Net::HTTP itself uses http_proxy only, and a URI has to have a scheme.
     def proxy(uri)
-      found = uri.find_proxy or return []
-      [found.host, found.port, *[found.user, found.password].map { |part| part && URI.decode_uri_component(part) }]
+      value = ->(name) { [name, name.upcase].map { |key| ENV[key].to_s.strip }.find { |text| text != '' } }
+      name = ["#{uri.scheme}_proxy", 'all_proxy'].find(&value) or return []
+      none = value.call('no_proxy').to_s
+      return [] if none == '*' || !uri.find_proxy("#{uri.scheme}_proxy" => 'http://proxy', 'no_proxy' => none)
+      scheme, user, password, host, port = PROXY.match(value.call(name))&.captures
+      raise IOError, "#{name.upcase} is no proxy that this can use: it has to look like http://proxy:8080" unless host && [nil, 'http'].include?(scheme&.downcase)
+      [host.delete('[]'), (port || 1080).to_i, *[user, password].map { |part| part&.b&.gsub(/%(\h\h)/) { $1.hex.chr } }]
     end
 
     def request(uri, extra = {}, &stream)
       5.times do
         location = nil
         # Without an address, no proxy at all.
-        Net::HTTP.start(uri.host, uri.port, *proxy(uri).values_at(0..3), use_ssl: uri.scheme == 'https', cert_store: trusted) do |http|
+        address, port, user, password = proxy(uri)
+        Net::HTTP.start(uri.host, uri.port, address, port, user, password, use_ssl: uri.scheme == 'https', cert_store: trusted) do |http|
           http.ignore_eof = false # a body that ends early is an error
           http.request(Net::HTTP::Get.new(uri, headers(uri).merge(extra))) do |response|
             if response.is_a?(Net::HTTPRedirection)
@@ -218,6 +228,8 @@ module Citri
         uri = URI.join(uri.to_s, location)
       end
       raise IOError, "too many redirects for #{uri}"
+    rescue Net::HTTPClientException => e # from a proxy: the Hub's answers go to the block
+      raise IOError, "the proxy does not let the connection to #{uri.host} through (#{e.message})"
     end
 
     # Downloads into a partial file next to the blob; an interrupted download

@@ -391,11 +391,50 @@ class HFCacheTest < Minitest::Test
     end
     ENV['HTTPS_PROXY'] = "http://127.0.0.1:#{proxy.addr[1]}"
     ENV['HF_ENDPOINT'] = 'https://hub.invalid'
-    error = assert_raises(IOError) { Citri::HFCache.get_json('/') }
+    message = refused { fetch_pinned }
+    assert_equal 1, asked.size # another try would not help
     assert_match(/\ACONNECT hub\.invalid:443/, asked.first)
-    assert_match(/cannot reach hub\.invalid.*403/, error.message)
+    assert_match(/proxy.*403/, message)
   ensure
     thread&.kill
     proxy&.close
+  end
+
+  def proxy(value, **others)
+    before = ENV.to_h
+    others.merge(HTTPS_PROXY: value).each { |name, text| ENV[name.to_s] = text }
+    Citri::HFCache.proxy(URI('https://hub.invalid/'))
+  ensure
+    ENV.replace(before)
+  end
+
+  # All that curl and Git understand.
+  def test_the_ways_to_name_a_proxy
+    {'http://proxy.corp:3128' => ['proxy.corp', 3128, nil, nil], 'proxy.corp:3128' => ['proxy.corp', 3128, nil, nil], '127.0.0.1:7890' => ['127.0.0.1', 7890, nil, nil],
+     'localhost:3128/' => ['localhost', 3128, nil, nil], 'http://[::1]:3128' => ['::1', 3128, nil, nil], 'http://ana:p%40ss@proxy:8080' => ['proxy', 8080, 'ana', 'p@ss'],
+     'http://user:100%@proxy:8080' => ['proxy', 8080, 'user', '100%'], 'CORP\ana:a#b@c:d@proxy:8080' => ['proxy', 8080, 'CORP\ana', 'a#b@c:d']}.each { |value, parts| assert_equal parts, proxy(value), value }
+    assert_empty proxy('')
+    assert_equal ['every', 81, nil, nil], proxy('', ALL_PROXY: 'every:81')
+  end
+
+  def test_the_hosts_without_a_proxy
+    ['*', 'hub.invalid', 'other.org, .invalid'].each { |hosts| assert_empty proxy('proxy:8080', NO_PROXY: hosts), hosts }
+    refute_empty proxy('proxy:8080', NO_PROXY: 'other.org')
+  end
+
+  # It says so without the password.
+  def test_a_proxy_that_cannot_be_used
+    ['socks5://proxy:1080', 'https://ana:secret@proxy:443', 'http://ana:secret@', 'http://ana:secret@proxy:port'].each do |value|
+      message = assert_raises(IOError, value) { proxy(value) }.message
+      assert_match(/HTTPS_PROXY/, message)
+      refute_match(/secret|\n/, message)
+    end
+  end
+
+  def test_an_endpoint_that_is_no_address
+    ['hub.invalid', 'hub.invalid:8080', 'https://', 'ftp://hub.invalid', 'http://a b'].each do |value|
+      ENV['HF_ENDPOINT'] = value
+      assert_match(/HF_ENDPOINT[^\n]*https:/, assert_raises(IOError, value) { fetch_pinned }.message)
+    end
   end
 end
