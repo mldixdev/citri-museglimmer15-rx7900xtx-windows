@@ -8,8 +8,25 @@ class ModelsTest < Minitest::Test
 
   def fetched(model)
     asked = []
-    Citri::HFCache.stub(:fetch, ->(repo, file, **pin) { asked << [repo, file, pin]; "/cache/#{file}" }) { Models.resolve(model, nil, nil, nil) }
+    Citri::HFCache.stub(:check_room, nil) do
+      Citri::HFCache.stub(:fetch, ->(repo, file, **pin) { asked << [repo, file, pin]; "/cache/#{file}" }) { Models.resolve(model, nil, nil, nil) }
+    end
     asked
+  end
+
+  # 20 GB free are enough for the model and not for what comes with it.
+  def test_the_disk_must_have_room_for_every_file_before_the_first_one
+    asked = []
+    full = ->(repo, files) { asked << [repo, files.keys]; raise IOError, 'full' }
+    Citri::HFCache.stub(:check_room, full) do
+      Citri::HFCache.stub(:fetch, ->(*) { flunk 'it downloads' }) do
+        [[nil, nil, nil], [false, false, nil], ['mine.gguf', nil, 'mine.mmproj']].each do |draft, vision, mmproj|
+          assert_raises(IOError) { Models.resolve('meta:int4', draft, vision, mmproj) }
+        end
+      end
+    end
+    files = Models::META_FILES.keys
+    assert_equal [files, files.first(1), files.first(1)].map { |names| [Models::META, names] }, asked
   end
 
   # The port was tested with these bytes; what Meta may publish later is not.

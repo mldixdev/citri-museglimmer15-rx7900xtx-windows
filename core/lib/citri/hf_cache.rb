@@ -17,9 +17,11 @@ module Citri
   #   refs/main                            the last commit main pointed to
   module HFCache
     PARTIAL = '.downloadInProgress'.freeze
+    # A server that cannot answer now.
+    Busy = Class.new(IOError)
     # What a connection that fails raises. A download goes on by itself until
     # it has failed this many times without a new byte.
-    CONNECTION = [SocketError, EOFError, Timeout::Error, OpenSSL::SSL::SSLError, Net::HTTPBadResponse, Errno::ECONNREFUSED, Errno::ECONNRESET,
+    CONNECTION = [Busy, SocketError, EOFError, Timeout::Error, OpenSSL::SSL::SSLError, Net::HTTPBadResponse, Errno::ECONNREFUSED, Errno::ECONNRESET,
                   Errno::ECONNABORTED, Errno::ETIMEDOUT, Errno::EHOSTUNREACH, Errno::ENETUNREACH, Errno::ENETDOWN, Errno::EPIPE].freeze
     ATTEMPTS = 4
     # Disk space that a download leaves, for the rest of the system.
@@ -141,8 +143,8 @@ module Citri
             move(written, ref)
             return commit
           end
-        rescue SystemCallError, IOError, SocketError, Timeout::Error, OpenSSL::SSL::SSLError, Net::HTTPError, JSON::ParserError, KeyError => e
-          warn "citri: cannot reach the Hugging Face Hub (#{e.message}); using the cache"
+        rescue SystemCallError, IOError, KeyError => e
+          warn "citri: #{e.message}; using the Hugging Face cache"
           @offline = true
         end
       end
@@ -162,9 +164,14 @@ module Citri
     end
 
     def get_json(path)
-      response = request(URI("#{endpoint}#{path}"))
-      raise Net::HTTPError.new("#{response.code} for #{path}", response) unless response.is_a?(Net::HTTPSuccess)
+      uri = URI("#{endpoint}#{path}")
+      response = request(uri)
+      raise IOError, "#{uri.host} answers #{response.code} for #{path}" unless response.is_a?(Net::HTTPSuccess)
       JSON.parse(response.body)
+    rescue *CONNECTION => e
+      raise IOError, "cannot reach #{uri.host} (#{e.message})"
+    rescue JSON::ParserError
+      raise IOError, "#{uri.host} does not answer as the Hugging Face Hub. Perhaps a proxy or a sign-in page answers in its place"
     end
 
     # HF_TOKEN goes only to the Hub; the signed CDN links it redirects to
@@ -200,7 +207,7 @@ module Citri
       FileUtils.mkdir_p(File.dirname(blob))
       failures = 0
       while (done = size_on_disk(partial, size)) < size
-        check_space(partial, size-done, name)
+        check_space(File.dirname(partial), size-done, name)
         begin
           receive(url, partial, done, size, name)
         rescue *CONNECTION => e
@@ -225,8 +232,21 @@ module Citri
       done > size ? 0 : done
     end
 
-    def check_space(partial, bytes, name)
-      free = free_space(File.dirname(partial))
+    # Whether the disk has room for what is still to come of several files,
+    # before the first one is downloaded: {path => {size:, sha256:}}.
+    def check_room(repo, files)
+      missing = files.sum do |path, pin|
+        dir, size = directory(repo, path), pin.fetch(:size)
+        blob, snapshots = File.join(dir, 'blobs', pin.fetch(:sha256)), File.join(dir, 'snapshots')
+        there = [blob] + Dir.glob(File.join('*', path), base: snapshots).map { |name| File.join(snapshots, name) }
+        there.any? { |file| whole?(file, size) } ? 0 : size-size_on_disk(blob+PARTIAL, size)
+      end
+      check_space(root, missing, repo) if missing.positive?
+    end
+
+    def check_space(dir, bytes, name)
+      dir = File.dirname(dir) until File.directory?(dir) || dir == File.dirname(dir) # it may be still to be made
+      free = free_space(dir)
       return if free.nil? || free >= bytes+SPARE
       raise IOError, format('%s needs %.1f GB on the disk of %s, which has %.1f GB free. Free some space, or set HF_HOME to a folder on another disk',
                             name, (bytes+SPARE) / 1e9, root, free / 1e9)
@@ -260,16 +280,20 @@ module Citri
       extra['range'] = "bytes=#{done}-" if done.positive?
       reported = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       request(URI(url), extra) do |response|
-        raise IOError, "#{response.code} downloading #{name}" unless response.is_a?(Net::HTTPSuccess)
+        code = response.code.to_i
+        raise Busy, "#{URI(url).host} answers #{code}" if [408, 429].include?(code) || code >= 500
+        raise IOError, "#{URI(url).host} answers #{code} for #{name}" unless response.is_a?(Net::HTTPSuccess)
         resumed = response.is_a?(Net::HTTPPartialContent)
         total = resumed ? response['content-range'].to_s[%r{/(\d+)\z}, 1]&.to_i : response.content_length
         unless total == size
           raise IOError, "#{URI(url).host} sent another file (#{total || 'some'} bytes) instead of #{name} (#{size} bytes). " \
                          'Perhaps a proxy or a sign-in page answers in its place'
         end
-        done = 0 unless resumed
+        # A server without ranges sends again what is there.
+        again = resumed ? 0 : done
         File.open(partial, done.zero? ? 'wb' : 'ab') do |io|
           response.read_body do |chunk|
+            chunk, again = chunk.byteslice(again..).to_s, [again-chunk.bytesize, 0].max if again.positive?
             io.write(chunk)
             done += chunk.bytesize
             now = Process.clock_gettime(Process::CLOCK_MONOTONIC)

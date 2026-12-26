@@ -45,9 +45,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         raise ArgumentError, '--enable-vision needs a preset model; give --mmproj FILE' if vision == true && !mmproj
         return [model, draft.is_a?(String) ? draft : nil, vision == false ? nil : mmproj, recode != false]
       end
-      target = fetch(preset, :model)
-      draft = fetch(preset, :draft) unless draft == false || draft.is_a?(String)
-      mmproj ||= fetch(preset, :mmproj) unless vision == false
+      parts = [:model]
+      parts << :draft unless draft == false || draft.is_a?(String)
+      parts << :mmproj unless mmproj || vision == false
+      Citri::HFCache.check_room(META, META_FILES.slice(*preset.values_at(*parts))) if preset[:repo] == META
+      target, *others = parts.map { |part| fetch(preset, part) }
+      draft = others.shift if parts.include?(:draft)
+      mmproj = others.shift if parts.include?(:mmproj)
       [target, draft || nil, vision == false ? nil : mmproj, recode.nil? ? preset[:recode] : recode]
     end
 

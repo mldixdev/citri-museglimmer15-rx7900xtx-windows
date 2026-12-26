@@ -14,13 +14,15 @@ class HFCacheTest < Minitest::Test
   PIN = 'c' * 40
 
   # A Hub with one repository and one file. It can close the connection after a
-  # given byte (each one at the next of @cuts), send a wrong byte, or a page.
+  # given byte (each one at the next of @cuts), send a wrong byte, or a page,
+  # be too busy to answer, or send only the whole file.
   def setup
     @dir = Dir.mktmpdir('citri-hf-')
     @requests = []
     @asked = []
     @cuts = []
-    @damage = @page = nil
+    @busy = []
+    @damage = @page = @whole = nil
     started = Queue.new
     @server = WEBrick::HTTPServer.new(Port: 0, BindAddress: '127.0.0.1', Logger: WEBrick::Log.new(File::NULL), AccessLog: [],
                                       StartCallback: -> { started << true })
@@ -33,7 +35,8 @@ class HFCacheTest < Minitest::Test
     [COMMIT, PIN].each do |commit|
       @server.mount_proc("/o/r/resolve/#{commit}/sub/w.gguf") do |req, res|
         @requests << req['range']
-        first = req['range'].to_s[/bytes=(\d+)-/, 1].to_i
+        raise WEBrick::HTTPStatus[@busy.shift] if @busy.any?
+        first = @whole ? 0 : req['range'].to_s[/bytes=(\d+)-/, 1].to_i
         res.status = 206 if first.positive?
         res['content-range'] = "bytes #{first}-#{DATA.bytesize-1}/#{DATA.bytesize}" if first.positive?
         body = DATA.byteslice(first..)
@@ -131,6 +134,45 @@ class HFCacheTest < Minitest::Test
     assert_equal 'bytes=100000-', @requests.last
   end
 
+  def test_a_busy_server_is_asked_again
+    write(partial, DATA.byteslice(0, 100_000))
+    @busy = [503, 429]
+    Citri::HFCache.stub(:sleep, nil) { assert_equal DATA, File.binread(fetch_pinned) }
+    assert_equal ['bytes=100000-']*3, @requests
+  end
+
+  def test_a_server_that_stays_busy
+    write(partial, DATA.byteslice(0, 100_000))
+    @busy = [503]*10
+    message = refused { fetch_pinned }
+    assert_match(/503/, message)
+    assert_match(/start again/i, message)
+    assert_equal 100_000, File.size(partial)
+  end
+
+  # Some mirrors and proxies begin again at the first byte.
+  def test_a_server_that_sends_only_the_whole_file_does_not_undo_what_came
+    write(partial, DATA.byteslice(0, 100_000))
+    @whole = true
+    @cuts = [60_000]*10
+    refused { fetch_pinned }
+    assert_equal 100_000, File.size(partial)
+    @cuts = [150_000]
+    Citri::HFCache.stub(:sleep, nil) { assert_equal DATA, File.binread(fetch_pinned) }
+  end
+
+  # For models that are not pinned: the Hub's list of files.
+  def test_a_list_that_does_not_come_is_one_line
+    fetch
+    forget
+    @server.unmount("/api/models/o/r/tree/#{COMMIT}")
+    File.delete(File.join(repo, 'snapshots', COMMIT, 'sub/w.gguf'))
+    assert_match(/\A127\.0\.0\.1 answers 404/, assert_raises(IOError) { fetch }.message)
+    forget
+    @server.mount_proc("/api/models/o/r/tree/#{COMMIT}") { |_, res| res.body = '<html>Sign in</html>' }
+    assert_match(/\A127\.0\.0\.1 .*sign-in page/, assert_raises(IOError) { fetch }.message)
+  end
+
   def test_offline_uses_the_cache
     fetch
     forget
@@ -211,6 +253,22 @@ class HFCacheTest < Minitest::Test
     end
     assert_empty @requests
     refute File.exist?(partial)
+  end
+
+  # Several files that are downloaded one after the other.
+  def test_the_space_for_all_the_files_that_are_missing
+    files = {'sub/w.gguf' => {size: DATA.bytesize, sha256: SHA256}, 'big.gguf' => {size: 3*10**9, sha256: 'e' * 64}}
+    room = ->(free) { Citri::HFCache.stub(:free_space, free) { Citri::HFCache.check_room('o/r', files) } }
+    message = refused { room.call(3.9*10**9) }
+    assert_match(/4\.0 GB/, message)
+    assert_match(/3\.9 GB free/, message)
+    assert_nil room.call(4.1*10**9)
+    # What is there, or came in part, needs no room.
+    fetch_pinned
+    write(File.join(repo, 'blobs', "#{'e' * 64}#{Citri::HFCache::PARTIAL}"), '')
+    File.truncate(File.join(repo, 'blobs', "#{'e' * 64}#{Citri::HFCache::PARTIAL}"), 0)
+    assert_nil room.call(4*10**9)
+    refute_nil(assert_raises(IOError) { room.call(4*10**9-1) })
   end
 
   def test_the_free_space_of_a_folder
