@@ -46,6 +46,35 @@ class ServerTest < Minitest::Test
     assert_equal ["http://127.0.0.1:#{port}/"], opened
   end
 
+  # The engine gets the connection, with which it notices that a client that
+  # waits for a reply in one piece is gone.
+  def test_the_engine_can_see_its_client_leave
+    seen = Queue.new
+    engine = Object.new
+    engine.define_singleton_method(:call) do |env|
+      seen << env[Citri::OpenAI::CLIENT]
+      seen << env[Citri::OpenAI::CLIENT].recv(1) # returns when the client closes the connection
+      [200, {}, []]
+    end
+    port = TCPServer.open('127.0.0.1', 0) { |probe| probe.addr[1] }
+    Dir.mktmpdir do |ui|
+      File.write(File.join(ui, 'index.html'), 'ui')
+      Citri::Server.stub_const_ui(ui) do
+        capture_io do
+          server = Thread.new { Citri::Server.run(engine, host: '127.0.0.1', port: port) }
+          client = Timeout.timeout(5) { begin; TCPSocket.new('127.0.0.1', port); rescue SystemCallError; sleep 0.05; retry; end }
+          client.write("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+          assert_kind_of TCPSocket, Timeout.timeout(5) { seen.pop }
+          client.close
+          assert_includes [nil, ''], Timeout.timeout(5) { seen.pop }
+        ensure
+          Rackup::Handler::WEBrick.shutdown
+          server.join(5) || server.kill
+        end
+      end
+    end
+  end
+
   # Windows' firewall asks about a program that listens at all addresses.
   def test_the_pcs_own_address_is_tried_first
     tried = []

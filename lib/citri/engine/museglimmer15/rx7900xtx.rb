@@ -32,6 +32,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--presence-penalty N' => 'Presence penalty for recent tokens (default 0)',
       '--repetition-penalty N' => 'Repetition penalty for recent tokens (default 1)',
       '--enable-tolerant-tool-calls' => 'Also accept function calls that differ from the template\'s format (default: return them as text)',
+      '--enable-undeclared-tool-calls' => 'In requests with tools, also pass on calls of functions that are not among them, with all arguments as strings (default: return them as text)',
       '--cache-sessions N' => 'Cached sessions including the active one (default 4)',
       '--cache-storage MODE' => 'Prompt cache storage: file or ram (default ram)',
       '--cache-size MIB' => 'Prompt cache budget in MiB (default 4096)',
@@ -71,7 +72,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, vision_device: :auto, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 4096,
-                 tolerant_tool_calls: false, recode: nil, share_drafter: false, self_check: nil)
+                 tolerant_tool_calls: false, undeclared_tool_calls: false, recode: nil, share_drafter: false, self_check: nil)
     explicit = !context_size.nil?
     @context_size = integer('context-size', context_size) if explicit
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
@@ -80,6 +81,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     raise ArgumentError, "vision-device must be one of #{Images::DEVICES.join(', ')}" unless Images::DEVICES.include?(vision_device)
     raise ArgumentError, 'tolerant-tool-calls must be enabled or disabled' unless [true, false].include?(tolerant_tool_calls)
     @tolerant_tool_calls = tolerant_tool_calls
+    raise ArgumentError, 'undeclared-tool-calls must be enabled or disabled' unless [true, false].include?(undeclared_tool_calls)
+    @undeclared_tool_calls = undeclared_tool_calls
     raise ArgumentError, 'recode must be enabled or disabled' unless [nil, true, false].include?(recode)
     raise ArgumentError, 'self-check must be enabled or disabled' unless [nil, true, false].include?(self_check)
     gpu_index = integer('gpu', gpu) if gpu
@@ -193,6 +196,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def prompt_tokens = ids.size
   end
 
+  # OpenAI's efforts below low. The model always reasons, so they are its least.
+  LESS_EFFORT = %w[none minimal].freeze
+
   def prepare(request)
     data = request.data
     if request.chat
@@ -202,9 +208,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       effort = @reasoning
       effort = kwargs['reasoning_effort'] if kwargs['reasoning_effort']
       effort = data['reasoning_effort'] if data['reasoning_effort']
+      effort = MuseSampling::EFFORTS.first if LESS_EFFORT.include?(effort)
     end
     sampling = MuseSampling.new(model: @model, draft: @draft, **@sampling_options.merge(request.sampling))
-    conversation = MuseChat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), reasoning: effort) if request.chat
+    conversation = MuseChat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), reasoning: effort,
+                                undeclared: @undeclared_tool_calls) if request.chat
     text = request.chat ? conversation.prompt : data['prompt']
     raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
     ids = request.chat ? Chat.tokens(@vocab, @specials, text, @seen) : Vocab.tokens(@vocab, text)

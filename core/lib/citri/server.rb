@@ -49,6 +49,8 @@ module Citri
           next [400, {'content-type' => 'text/plain'}, ["#{message}\n"]]
         end
         path = env['PATH_INFO'].to_s
+        # Rack does not give the connection, which WEBrick keeps in its thread.
+        env[OpenAI::CLIENT] = Thread.current[:WEBrickSocket]
         next engine.call(env) if OpenAI::ROUTES.any? { |prefix| path == prefix || path.start_with?("#{prefix}/") }
         env = env.merge('PATH_INFO' => "#{path}index.html") if path.end_with?('/')
         status, headers, body = files.call(env)

@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'socket'
 require 'stringio'
 require 'tmpdir'
 require 'rack/mock_request'
@@ -230,6 +231,76 @@ class OpenAITest < Minitest::Test
     refute Citri::OpenAI::SLOT.locked?
   end
 
+  # An engine that takes its time for tokens that it does not pass on, as while
+  # the model writes a function call.
+  def silent_engine
+    engine = Engine.new
+    seen = {tokens: 0, cancelled: false}
+    engine.define_singleton_method(:complete) do |_prepared, _request, _limit, timings|
+      timings.start_prompt(1, 0)
+      timings.advance_prompt(1)
+      timings.finish_prompt
+      yield if block_given?
+      100.times { sleep 0.01; timings.record_token; seen[:tokens] += 1 }
+      ['length', 0]
+    rescue Citri::Cancelled
+      seen[:cancelled] = true
+      raise
+    end
+    [engine, seen]
+  end
+
+  def test_disconnect_while_a_call_is_written_stops_it
+    engine, seen = silent_engine
+    writes = 0
+    quiet { with_quick_comments { stream(engine) { |data| (writes += 1) > 1 ? raise(Errno::ECONNRESET) : data.bytesize } } }
+    assert seen[:cancelled]
+    assert_operator seen[:tokens], :<, 50
+    refute Citri::OpenAI::SLOT.locked?
+  end
+
+  # Both ends of a connection.
+  def connection
+    server = TCPServer.new('127.0.0.1', 0)
+    client = TCPSocket.new('127.0.0.1', server.addr[1])
+    yield server.accept, client
+  ensure
+    server&.close
+    client&.close
+  end
+
+  def buffered(engine, socket)
+    env = Rack::MockRequest.env_for('/v1/completions', method: 'POST', input: JSON.generate(prompt: 'x'),
+                                    'CONTENT_TYPE' => 'application/json', Citri::OpenAI::CLIENT => socket)
+    quiet { with_quick_comments { engine.call(env) } }
+  end
+
+  # A reply in one piece writes nothing before it is done, so it does not
+  # notice by itself that nobody waits for it.
+  def test_a_reply_in_one_piece_stops_when_its_client_leaves
+    connection do |socket, client|
+      engine, seen = silent_engine { client.close }
+      # Nobody reads the reply, and the server must not look for another request
+      # on this connection.
+      assert_equal [499, 'close', []], buffered(engine, socket).then { |status, headers, body| [status, headers['connection'], body] }
+      assert seen[:cancelled]
+      assert_operator seen[:tokens], :<, 50
+      refute Citri::OpenAI::SLOT.locked?
+    end
+  end
+
+  def test_a_reply_in_one_piece_goes_on_while_its_client_waits
+    connection do |socket, client|
+      engine, seen = silent_engine
+      assert_equal 200, buffered(engine, socket)[0]
+      client.write("GET /health HTTP/1.1\r\n") # the next request, already on its way
+      assert_equal 200, buffered(engine, socket)[0]
+      assert_equal 'G', socket.getc # and with input that Ruby read ahead
+      assert_equal 200, buffered(engine, socket)[0]
+      assert_equal [300, false], seen.values_at(:tokens, :cancelled)
+    end
+  end
+
   def test_a_request_whose_client_left_while_it_waited_does_not_run
     engine = Engine.new(pieces: %w[a])
     left = Queue.new
@@ -298,6 +369,18 @@ class OpenAITest < Minitest::Test
         assert_equal 200, app.call(Rack::MockRequest.env_for('/health', 'HTTP_HOST' => 'example.org'))[0]
       end
     end
+  end
+
+  # llama-server's id_task counts requests, so that a program that looks now
+  # and then can tell that somebody used the server in between.
+  def test_slots_name_the_latest_request
+    engine = Engine.new(pieces: %w[a])
+    task = -> { JSON.parse(get(engine, '/slots')[2].join).dig(0, 'id_task') }
+    assert_equal(-1, task.call)
+    quiet { 2.times { post(engine, '/v1/completions', prompt: 'x') } }
+    assert_equal 1, task.call
+    post(engine, '/v1/completions', prompt: '') # refused, so it is none
+    assert_equal 1, task.call
   end
 
   def test_observers_see_each_completion

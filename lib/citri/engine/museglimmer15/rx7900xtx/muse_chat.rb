@@ -18,12 +18,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     attr_reader :tools, :images
 
-    def initialize(messages, tools, choice, reasoning:)
+    # undeclared: true takes calls of functions that are not among the tools
+    # for calls, too.
+    def initialize(messages, tools, choice, reasoning:, undeclared: false)
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
       raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
       raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
       raise ArgumentError, "reasoning_effort must be one of #{MuseSampling::EFFORTS.join(', ')}" unless MuseSampling::EFFORTS.include?(reasoning)
-      @messages, @reasoning = messages, reasoning
+      @messages, @reasoning, @undeclared = messages, reasoning, undeclared
       @tools = choice == 'none' ? [] : tools
       @schemas = @tools.to_h do |tool|
         f = tool['function'] if tool.is_a?(Hash) && tool['type'] == 'function'
@@ -96,12 +98,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # A function call from the body of a message to a tool recipient, or nil
-    # when it does not parse or names no known function.
+    # when it does not parse or names no function that callable? allows.
     def parse_call(text)
       match = %r{\A\s*<atem:function_calls>\s*<atem:invoke name="([^"]*)">\s*(.*?)\s*</atem:invoke>\s*</atem:function_calls>\s*\z}m.match(text)
       return unless match
       name = unescape(match[1])
-      return unless @schemas.key?(name)
+      return unless callable?(name)
       args, rest = arguments(name, match[2], %r{\A<atem:parameter name="([^"]*)">(.*?)</atem:parameter>\s*}m)
       function_call(name, args) if rest.empty?
     end
@@ -117,15 +119,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The function calls of a message to a tool recipient that parse_call
     # refuses, and the text around them: several calls, spaces inside tags,
     # single quotes, and names with a namespace that no tool has. Nil unless
-    # every call in the message is complete and names a known function, so
-    # that no call is lost and none runs with part of its arguments.
+    # every call in the message is complete and names a function that
+    # callable? allows, so that no call is lost and none runs with part of its
+    # arguments.
     def parse_calls(text)
       calls, around, rest = [], +'', text
       while (invoke = INVOKE.match(rest))
         around << invoke.pre_match
         name = unescape(invoke[1] || invoke[2])
-        name = name.split('.').last unless @schemas.key?(name)
-        return unless @schemas.key?(name)
+        name = name.split('.').last if !@schemas.key?(name) && @schemas.key?(name.split('.').last)
+        return unless callable?(name)
         args, rest = arguments(name, invoke.post_match, PARAMETER)
         return unless (closing = INVOKE_END.match(rest))
         calls << function_call(name, args)
@@ -148,14 +151,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     private
 
+    # A declared function with a namespace that no tool has is not undeclared:
+    # parse_calls takes the namespace off.
+    def callable?(name) = @schemas.key?(name) || (@undeclared && !name.empty? && !@schemas.key?(name.split('.').last))
+
     # The arguments that TEXT starts with, as PARAMETER matches them, and the
-    # text after them.
+    # text after them. Those of an undeclared function are strings.
     def arguments(name, text, parameter)
       args = {}
       while (param = parameter.match(text))
         *key, val = param.captures
         key = unescape(key.compact.first)
-        schema = @schemas.fetch(name)[key]
+        schema = @schemas.fetch(name, {})[key]
         if schema.is_a?(Hash) && schema['type'] && schema['type'] != 'string'
           begin
             val = JSON.parse(val)

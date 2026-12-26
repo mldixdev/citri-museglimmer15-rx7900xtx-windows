@@ -1,4 +1,5 @@
 require 'json'
+require 'socket'
 require 'uri'
 require 'securerandom'
 require_relative 'cancelled'
@@ -25,6 +26,8 @@ module Citri
     KEEPALIVE_SECONDS = 1
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
     ROUTES = %w[/v1 /props /slots /health /tools].freeze
+    # The env key under which the server may pass the client's socket.
+    CLIENT = 'citri.client'
     SLOT = Mutex.new
 
     # A completion request after the checks common to every engine. sampling
@@ -45,8 +48,9 @@ module Citri
         report_progress
       end
 
-      # The client is gone. A request that waits for its turn or prefills
-      # writes nothing, so it finds out here.
+      # The client is gone. A request that waits for its turn, prefills or
+      # decodes what it does not pass on yet writes nothing, so it finds out
+      # here.
       def cancel = @cancelled = true
       def check_client = (raise Cancelled if @cancelled)
 
@@ -83,6 +87,7 @@ module Citri
       end
 
       def record_token
+        check_client
         @predicted_n += 1
         @last_token = clock
       end
@@ -178,7 +183,7 @@ module Citri
                when '/health' then {status: 'ok'}
                when '/props' then {role: 'model', model_alias: model_id, total_slots: 1}.merge(properties)
                when '/tools' then []
-               when '/slots' then [{id: 0, is_processing: SLOT.locked?, n_ctx: context_size}]
+               when '/slots' then [{id: 0, id_task: @latest_task || -1, is_processing: SLOT.locked?, n_ctx: context_size}]
                when %r{\A/slots/([^/]+)\z} then return slot_action($1, env, method)
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{model_id}" then model
@@ -190,7 +195,7 @@ module Citri
                  # The server has one model, so any model name selects it, as in
                  # llama-server; many clients send a fixed name.
                  # Null is an optional field that is not there.
-                 return completion(data.compact, route == '/v1/chat/completions', env['HTTP_X_CONVERSATION_ID'])
+                 return completion(data.compact, route == '/v1/chat/completions', env['HTTP_X_CONVERSATION_ID'], env[CLIENT])
                else return openai_error(404, 'Unknown endpoint')
                end
       return openai_error(405, 'Use GET') unless %w[GET HEAD].include?(method)
@@ -240,7 +245,7 @@ module Citri
        [JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})]]
     end
 
-    def completion(data, chat, conversation_id)
+    def completion(data, chat, conversation_id, client)
       raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
       if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
         raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
@@ -291,6 +296,7 @@ module Citri
       generate = proc do |&emit|
         SLOT.synchronize do
           timings.check_client
+          @latest_task = (@latest_task || -1) + 1
           finish, usage, error = 'error', nil, nil
           begin
             notify(:start, id: id, prompt_tokens: prompt_tokens, limit: limit)
@@ -329,7 +335,7 @@ module Citri
       if stream
         stream_response(base, chat, stream_options['include_usage'], timings, live_timings, progress, generate)
       else
-        complete_response(base, chat, generate)
+        complete_response(base, chat, timings, client, generate)
       end
     end
 
@@ -396,19 +402,52 @@ module Citri
       [200, {'content-type' => 'text/event-stream', 'cache-control' => 'no-cache'}, body]
     end
 
-    def complete_response(base, chat, generate)
+    # Runs the block while a thread looks after the client. A reply in one
+    # piece writes nothing before it is done, so without this the engine would
+    # finish it for nobody, and the requests behind it would wait.
+    def watching(client, timings)
+      return yield unless client
+      stop = Queue.new
+      watch = Thread.new do
+        while stop.pop(timeout: KEEPALIVE_SECONDS).nil?
+          break timings.cancel if left?(client)
+        end
+      end
+      yield
+    ensure
+      stop&.push(true)
+      watch&.join
+    end
+
+    # Whether the client closed the connection: its input is at the end. So it
+    # is if the client closed only its side and still reads, which from here
+    # looks the same and which HTTP clients do not do.
+    def left?(client)
+      return false unless client.wait_readable(0)
+      [nil, ''].include?(client.recv_nonblock(1, Socket::MSG_PEEK, exception: false))
+    rescue SystemCallError
+      true
+    rescue IOError # input that Ruby read ahead, unless the socket is closed here
+      client.closed?
+    end
+
+    def complete_response(base, chat, timings, client, generate)
       message = {role: 'assistant', content: +''}
-      reason, usage, stats = generate.call do |field,value|
-        if field == :tool_calls
-          (message[field] ||= []).concat(value.map { |call| call.reject { |key,_| key == :index } })
-        else
-          (message[field] ||= +'') << value
+      reason, usage, stats = watching(client, timings) do
+        generate.call do |field,value|
+          if field == :tool_calls
+            (message[field] ||= []).concat(value.map { |call| call.reject { |key,_| key == :index } })
+          else
+            (message[field] ||= +'') << value
+          end
         end
       end
       message[:content] = nil if message[:tool_calls] && message[:content].empty?
       choice = chat ? {message: message} : {text: message[:content]}
       [200, {'content-type' => 'application/json'},
        [JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))]]
+    rescue Cancelled
+      [499, {'connection' => 'close'}, []] # The client closed the connection, so nobody reads this.
     end
   end
 end

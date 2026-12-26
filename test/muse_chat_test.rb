@@ -90,8 +90,9 @@ class MuseChatTest < Minitest::Test
   START, BODY, ENDING = 900, 901, 902
   PIECES = {START=>'<|start|>', BODY=>'<|message|>', ENDING=>'<|eom|>'}.freeze
 
-  def reply(tokens, pieces, tools: [], tolerant: false)
+  def reply(tokens, pieces, tools: [], tolerant: false, undeclared: false, **fields)
     server = Citri::Engine::MuseGlimmer15::RX7900XTX.allocate
+    server.instance_variable_set(:@undeclared_tool_calls, undeclared)
     {context_size: 4096, model_id: 'muse', reasoning: 'low', default_seed: 1, sampling_options: {}, specials: [],
      message_start: START, message_body: BODY, message_end: ENDING, draft: nil, tolerant_tool_calls: tolerant}.each { |k, v| server.instance_variable_set(:"@#{k}", v) }
     model = Struct.new(:metadata).new({'general.sampling.temp'=>1.0})
@@ -105,7 +106,7 @@ class MuseChatTest < Minitest::Test
     cache.define_singleton_method(:generate, generate)
     server.instance_variable_set(:@cache, cache)
     env = Rack::MockRequest.env_for('/v1/chat/completions', method: 'POST', 'CONTENT_TYPE' => 'application/json',
-                                    input: JSON.generate(messages: [{role: 'user', content: 'Hi'}], tools: tools))
+                                    input: JSON.generate(messages: [{role: 'user', content: 'Hi'}], tools: tools, **fields))
     _, _, body = Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.stub(:tokens, [11, 12]) do
       Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.stub(:piece, ->(_, i) { PIECES[i] || pieces.fetch(i) }) { server.call(env) }
     end
@@ -136,5 +137,47 @@ class MuseChatTest < Minitest::Test
     cut = body[0, body.index('Rome')+2]
     choice = reply([0, BODY, 1], ['assistant to=get_weather', cut], tools: [WEATHER], tolerant: true)
     assert_equal [cut, nil], choice['message'].values_at('content', 'tool_calls')
+  end
+
+  # Some agents describe functions in their instructions, or take them away
+  # during a conversation, and answer a call that they do not know.
+  def test_calls_of_undeclared_functions_are_an_option
+    body = block(invoke('preview', 'New & York'))
+    ask = ->(text, **options) { reply([0, BODY, 1], ['assistant to=preview', text], tools: [WEATHER], **options).then { |c| [*c['message'].values_at('content', 'tool_calls'), c['finish_reason']] } }
+    assert_equal [body, nil, 'stop'], ask.call(body)
+    assert_equal [body, nil, 'stop'], ask.call(body, tolerant: true)
+    names = ->(calls) { calls.map { |c| [c.dig('function', 'name'), JSON.parse(c.dig('function', 'arguments'))['city']] } }
+    [false, true].each do |tolerant|
+      content, calls, reason = ask.call(body, undeclared: true, tolerant: tolerant)
+      assert_equal [nil, [['preview', 'New & York']], 'tool_calls'], [content, names.call(calls), reason]
+      cut = body[0, body.index('York')]
+      assert_equal [cut, nil, 'stop'], ask.call(cut, undeclared: true, tolerant: tolerant)
+    end
+    # A declared function with a namespace that no tool has is that function,
+    # with its types, or text as without the option; never one of another name.
+    prefixed = block(%(<atem:invoke name="functions.get_weather">\n<atem:parameter name="days">3</atem:parameter>\n</atem:invoke>))
+    assert_equal [prefixed, nil, 'stop'], ask.call(prefixed, undeclared: true)
+    _, calls, = ask.call(prefixed, undeclared: true, tolerant: true)
+    assert_equal ['get_weather', {'days' => 3}], [calls[0].dig('function', 'name'), JSON.parse(calls[0].dig('function', 'arguments'))]
+    _, calls, = ask.call(block(invoke('functions.get_weather', 'Rome'), invoke('web.open', 'Oslo')), undeclared: true, tolerant: true)
+    assert_equal [%w[get_weather Rome], %w[web.open Oslo]], names.call(calls)
+    # Without tools there is nothing to call, so all is text.
+    assert_equal [body, nil, 'stop'], ask.call(body, undeclared: true, tool_choice: 'none')
+    choice = reply([0, BODY, 1], ['assistant to=preview', body], undeclared: true)
+    assert_equal [body, nil], choice['message'].values_at('content', 'tool_calls')
+  end
+
+  # Clients that ask for no reasoning, as for a title, get the least there is.
+  def test_no_effort_is_the_least_effort
+    server = Citri::Engine::MuseGlimmer15::RX7900XTX.allocate
+    {model: Struct.new(:metadata).new({}), sampling_options: {}, specials: [], reasoning: 'xhigh'}.each { |k, v| server.instance_variable_set(:"@#{k}", v) }
+    strength = lambda do |fields|
+      data = {'messages' => [{'role' => 'user', 'content' => 'Hi'}], **fields}
+      request = Citri::OpenAI::Request.new(chat: true, data: data, sampling: {})
+      Citri::Engine::MuseGlimmer15::RX7900XTX::Chat.stub(:tokens, [11]) { server.prepare(request).conversation.prompt[/Reasoning strength: (\d+)/, 1] }
+    end
+    assert_equal %w[512 8 8 8 256], [{}, {'reasoning_effort' => 'none'}, {'reasoning_effort' => 'minimal'},
+                                     {'chat_template_kwargs' => {'reasoning_effort' => 'none'}}, {'reasoning_effort' => 'high'}].map(&strength)
+    assert_match(/low, medium, high, xhigh/, assert_raises(ArgumentError) { strength.call('reasoning_effort' => 'off') }.message)
   end
 end
