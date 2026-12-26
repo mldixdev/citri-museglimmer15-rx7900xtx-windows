@@ -13,6 +13,10 @@ WINDOWS = Gem.win_platform?
 # that built this Ruby.
 RubyInstaller::Runtime.enable_msys_apps if WINDOWS && defined?(RubyInstaller::Runtime)
 
+# From this, CMake knows the processor, and ggml which code to build for it. The
+# shell of an MSYS2 that another one's has started does not pass it on.
+ENV['PROCESSOR_ARCHITECTURE'] ||= 'AMD64' if WINDOWS
+
 task :submodule do
   abort 'Initialize llama.cpp with git submodule update --init' unless File.file?("#{LLAMA_SRC}/CMakeLists.txt")
 end

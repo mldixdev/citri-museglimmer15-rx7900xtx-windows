@@ -41,6 +41,8 @@ if WINDOWS
        "-DOpenMP_gomp_LIBRARY=#{mingw}/lib/libgomp.a", "-DOpenMP_mingwthrd_LIBRARY=#{mingw}/lib/libmingwthrd.a",
        # Without the time in it, the same source gives the same file anywhere.
        '-DCMAKE_MODULE_LINKER_FLAGS=-static -s -Wl,--no-insert-timestamp'
+    # For a processor that it does not know, ggml ignores the options above.
+    abort "ggml's code for the CPU would not use AVX2" unless File.read("#{RELEASE_NATIVE}/build.ninja").include?(' -mavx2 ')
     sh 'cmake', '--build', RELEASE_NATIVE, '--parallel', JOBS, '--target', File.basename(EXTENSION, '.*')
     # Windows and the graphics driver have these. Ruby's DLL is next to ruby.exe.
     system_dlls = /\A(api-ms-win-.*|kernel32|advapi32|user32|ws2_32|bcrypt|ole32|shell32|pdh|vulkan-1)\.dll\z/
