@@ -1,0 +1,64 @@
+# Builds the portable package from the public source, on GitHub's machines, for
+# a tag such as v0.3.6-windows.1. The result is a draft release with the zip,
+# its SHA-256 and a signed statement of the commit and the run it comes from:
+#
+#   gh attestation verify citri-museglimmer15-windows-x64.zip --repo mldixdev/citri-museglimmer15-rx7900xtx-windows
+#
+# Everything it runs is pinned: these actions by commit, and the tools by
+# SHA-256 in packaging/toolchain.txt. packaging/build.ps1 does the same on any
+# PC. Started by hand, it only builds and checks.
+name: Release
+
+on:
+  push:
+    tags: ['v*-windows.*']
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: write # the draft release
+      id-token: write # the statement's signature
+      attestations: write
+    defaults:
+      run:
+        shell: powershell
+    env:
+      TOOLS: ${{ github.workspace }}\..\citri-tools
+      PACKAGE: build/release/citri-museglimmer15-windows-x64.zip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: The tag is the version in the source
+        if: github.ref_type == 'tag'
+        run: |
+          $version = [regex]::Match((Get-Content lib/citri/engine/museglimmer15/rx7900xtx/version.rb -Raw), "VERSION = '(.+?)'").Groups[1].Value
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "the tag is $env:GITHUB_REF_NAME and the version $version" }
+
+      - name: Install the pinned tools
+        run: ./packaging/toolchain.ps1 -Destination $env:TOOLS
+
+      # These machines have no graphics card: tests that need one are skipped.
+      - name: Build, test and check the package
+        run: ./packaging/build.ps1 -Toolchain $env:TOOLS -Scratch $env:RUNNER_TEMP -VulkanLoader "$env:TOOLS\msys64\ucrt64\bin\vulkan-1.dll"
+
+      - name: State where it comes from
+        if: github.ref_type == 'tag'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ env.PACKAGE }}
+
+      - name: Draft the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME $env:PACKAGE "$env:PACKAGE.sha256" --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "Citri for Muse Glimmer 1.5 on Windows, $env:GITHUB_REF_NAME" --notes-file packaging/release-notes.md
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
