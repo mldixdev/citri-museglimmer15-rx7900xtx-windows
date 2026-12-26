@@ -6,6 +6,7 @@
 #
 #   ruby checks/server.rb [http://127.0.0.1:8080]
 #   ruby checks/server.rb [http://127.0.0.1:8080] --context-end
+#   check.cmd [...], in the package
 #
 # The model may word a right answer in another way, so it has three tries. What
 # the server has no room or no image encoder for is skipped. --context-end
@@ -33,6 +34,14 @@ class Checks
   # Only the likeliest token, without the time that another temperature costs.
   LIKELIEST = {min_p: 1.0}.freeze
   TRIES = 3..5 # their seeds
+
+  # What the command line asks for.
+  def self.main(args)
+    options, addresses = args.partition { |arg| arg.start_with?('--') }
+    abort "unknown option: #{(options - ['--context-end']).first}" unless (options - ['--context-end']).empty?
+    server = ChatServer.find(addresses.first || 'http://127.0.0.1:8080')
+    exit(new(server).run(*(options.empty? ? PARTS.keys-[:context_end] : [:context_end])))
+  end
 
   def self.tool(name, description, required, **parameters)
     properties = parameters.transform_values { |type| type.is_a?(Hash) ? type : {type: type} }
@@ -95,9 +104,9 @@ class Checks
   end
 
   # Each turn repeats all that came before it.
-  def reads_only_new(name, turns)
+  def reads_only_new(name, turns, otherwise = nil)
     again = turns.each_cons(2).find { |before, turn| turn.cached.zero? || turn.cached < before.prompt-64 }&.last
-    check(name, again.nil?, (again || turns.last).reused)
+    check(name, again.nil?, [(again || turns.last).reused, *(otherwise if again)].join(': '))
   end
 
   def user(content) = {role: 'user', content: content}
@@ -140,10 +149,10 @@ class Checks
     effort = ->(name) { answer("effort #{name}", ->(r) { r.finish == 'stop' && r.text.include?('391') }, :speed) { |seed| ask(question, name, seed: seed) } }
     effort.call('low')
 
-    # As after a subagent: this is the third conversation. The server keeps
-    # four unless it was told otherwise (--cache-sessions, --cache-size).
+    # As after a subagent: this is the third conversation.
     main += [third.message, *third.calls.map { |call| result(call, 'lib/cache.rb:12: def rewind') }]
-    reads_only_new('back in the first of three conversations it reads only what is new', [third, ask(main)])
+    reads_only_new('back in the first of three conversations it reads only what is new', [third, ask(main)],
+                   'the server keeps four conversations unless --cache-sessions or --cache-size says otherwise')
     %w[medium high xhigh].each(&effort)
   end
 
@@ -268,9 +277,4 @@ class Checks
   end
 end
 
-if $PROGRAM_NAME == __FILE__
-  options, addresses = ARGV.partition { |arg| arg.start_with?('--') }
-  abort "unknown option: #{(options - ['--context-end']).first}" unless (options - ['--context-end']).empty?
-  server = ChatServer.find(addresses.first || 'http://127.0.0.1:8080')
-  exit(Checks.new(server).run(*(options.empty? ? Checks::PARTS.keys-[:context_end] : [:context_end])))
-end
+Checks.main(ARGV) if $PROGRAM_NAME == __FILE__

@@ -46,7 +46,7 @@ Move-Item -LiteralPath $unpacked $folder
 $root = Join-Path $folder 'citri-museglimmer15-windows-x64'
 Assert-That 'one folder, with a fixed name' (((Get-ChildItem -LiteralPath $folder).Name -join ',') -eq 'citri-museglimmer15-windows-x64')
 $entries = if (Test-Path -LiteralPath $root) { (Get-ChildItem -LiteralPath $root).Name | Sort-Object } else { @() }
-Assert-That 'its contents' (($entries -join ',') -eq 'citri.cmd,core,CREDITS.txt,engine,licenses,README.txt,ruby,start.cmd') ($entries -join ',')
+Assert-That 'its contents' (($entries -join ',') -eq 'check.cmd,citri.cmd,core,CREDITS.txt,engine,licenses,README.txt,ruby,start.cmd') ($entries -join ',')
 
 # Names of the machine that built it. findstr reads binary files too.
 $words = @($BuiltIn) + @($env:USERPROFILE) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\'); $_.TrimEnd('\') -replace '\\', '/' } | Sort-Object -Unique
@@ -88,8 +88,15 @@ try {
     Set-Content -LiteralPath "$folder\try.cmd" '@"%~dp0citri-museglimmer15-windows-x64\start.cmd" --gpu 99 < NUL' -Encoding ascii
     $started = Invoke-Captured "$folder\try.cmd" @()
     Assert-That 'start.cmd keeps its window open after an error' ($started.Text -match 'needs a Radeon RX 7900 XTX' -and $started.Text.Contains($key.Trim())) $started.Text
+    foreach ($way in @(), @('soak'), @('speed')) {
+        $checks = Invoke-Captured "$root\check.cmd" ($way + '18098')
+        Assert-That "check.cmd $way looks for a server" ($checks.Code -eq 1 -and $checks.Text -match '^no server at http://127\.0\.0\.1:18098: ') "exit $($checks.Code): $($checks.Text)"
+    }
     # Without citri.cmd, which takes them away.
     foreach ($name in 'RUBYOPT', 'RUBYLIB', 'GEM_HOME', 'GEM_PATH') { [Environment]::SetEnvironmentVariable($name, $null) }
+    $trust = 'roots = OpenSSL::X509::Certificate.load(File.binread(Citri::HFCache.certificates_file)); exit(Citri::HFCache.trusted.verify(roots.find { |one| one.not_after > Time.now }))'
+    $trusts = Invoke-Captured "$root\ruby\bin\ruby.exe" @('-I', "$root\core\lib", '-r', 'citri/hf_cache', '-e', $trust)
+    Assert-That 'it trusts the certificates that Ruby comes with' ($trusts.Code -eq 0) $trusts.Text
     $env:CITRI_CORE_LIB = "$root\core\lib"
     $page = Invoke-Captured "$root\ruby\bin\ruby.exe" @("$PSScriptRoot\serve-page.rb")
     Assert-That 'the server gives the chat page and answers /health' ($page.Code -eq 0) $page.Text

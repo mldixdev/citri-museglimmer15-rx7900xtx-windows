@@ -41,7 +41,8 @@ class StartCmdTest < Minitest::Test
   end
 
   def run_cmd(name, *arguments, env: {})
-    output, status = Open3.capture2e(env, File.join(@folder, name).tr('/', '\\'), *arguments, stdin_data: '')
+    program = File.join(@folder, name).tr('/', '\\')
+    output, status = Open3.capture2e(env, [program, program], *arguments, stdin_data: '')
     [output.force_encoding('UTF-8').scrub, status]
   end
 
@@ -79,5 +80,29 @@ class StartCmdTest < Minitest::Test
     paths = output[/^GEMS (.*)$/, 1]
     assert paths, output
     assert_equal [File.realpath("#{@folder}/ruby/#{gems}")], eval(paths).uniq
+  end
+
+  # Explorer runs a file inside a zip from a folder where it is alone.
+  def test_start_from_within_the_zip
+    FileUtils.rm(File.join(@folder, 'citri.cmd'))
+    output, status = run_cmd('start.cmd')
+    assert_match(/extract/i, output)
+    assert_includes output, @pause
+    assert_equal 1, status.exitstatus
+  end
+
+  def test_check_runs_the_checks_in_a_folder_with_any_name
+    FileUtils.mkdir_p(File.join(@folder, 'engine/checks'))
+    File.write(File.join(@folder, 'engine/checks/run.rb'), 'def run_check(args) = (puts "ARGS #{args.inspect}", "GEMS #{Gem.path.uniq.size}"; exit(3))')
+    output, status = run_cmd('check.cmd', 'soak', '9000', '--minutes', '1', env: {'GEM_PATH' => 'C:\none;C:\other', 'RUBYOPT' => '-rnothing'})
+    assert_includes output, 'ARGS ["soak", "9000", "--minutes", "1"]'
+    assert_includes output, 'GEMS 1'
+    assert_equal 3, status.exitstatus
+    refute_includes output, @pause
+    # As a double-click does it.
+    output, status = run_cmd('check.cmd')
+    assert_includes output, 'ARGS []'
+    assert_includes output, @pause
+    assert_equal 3, status.exitstatus
   end
 end

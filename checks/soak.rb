@@ -8,6 +8,7 @@
 # taking memory.
 #
 #   ruby checks/soak.rb [http://127.0.0.1:8080] [--minutes 60] [--pid PID]
+#   check.cmd soak [...], in the package
 #
 # --pid is the server's process, to watch its memory on Windows.
 require 'optparse'
@@ -41,6 +42,23 @@ class Soak
 
   # A conversation that has a code of its own.
   Talk = Struct.new(:code, :messages, :tokens)
+
+  # What the command line asks for.
+  def self.main(args)
+    options = {minutes: 60.0, every: 5.0, tokens: 150_000, cut_after: 1.0, pid: nil}
+    OptionParser.new do |o|
+      o.banner = 'Usage: ruby checks/soak.rb [http://127.0.0.1:8080] [options]'
+      o.on('--minutes N', Float, 'How long (default 60)') { |v| options[:minutes] = v }
+      o.on('--every N', Float, 'Minutes between two measurements (default 5)') { |v| options[:every] = v }
+      o.on('--tokens N', Integer, 'Where a conversation begins again (default 150000)') { |v| options[:tokens] = v }
+      o.on('--cut-after N', Float, 'Seconds, times one to four, until a request is cut (default 1)') { |v| options[:cut_after] = v }
+      o.on('--pid PID', Integer, "The server's process, to watch its memory (Windows)") { |v| options[:pid] = v }
+    end.parse!(args)
+    server = ChatServer.find(args.first || 'http://127.0.0.1:8080')
+    exit(new(server, images: server.vision?, **options).run)
+  rescue OptionParser::ParseError => e
+    abort e.message
+  end
 
   def initialize(server, minutes:, every:, tokens:, cut_after:, pid:, images:)
     @server, @minutes, @every, @tokens, @cut_after, @pid, @images = server, minutes, every, tokens, cut_after, pid, images
@@ -177,16 +195,4 @@ class Soak
   end
 end
 
-if $PROGRAM_NAME == __FILE__
-  options = {minutes: 60.0, every: 5.0, tokens: 150_000, cut_after: 1.0, pid: nil}
-  OptionParser.new do |o|
-    o.banner = 'Usage: ruby checks/soak.rb [http://127.0.0.1:8080] [options]'
-    o.on('--minutes N', Float, 'How long (default 60)') { |v| options[:minutes] = v }
-    o.on('--every N', Float, 'Minutes between two measurements (default 5)') { |v| options[:every] = v }
-    o.on('--tokens N', Integer, 'Where a conversation begins again (default 150000)') { |v| options[:tokens] = v }
-    o.on('--cut-after N', Float, 'Seconds, times one to four, until a request is cut (default 1)') { |v| options[:cut_after] = v }
-    o.on('--pid PID', Integer, "The server's process, to watch its memory (Windows)") { |v| options[:pid] = v }
-  end.parse!
-  server = ChatServer.find(ARGV.first || 'http://127.0.0.1:8080')
-  exit(Soak.new(server, images: server.vision?, **options).run)
-end
+Soak.main(ARGV) if $PROGRAM_NAME == __FILE__

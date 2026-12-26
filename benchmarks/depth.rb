@@ -6,6 +6,7 @@
 # llama.cpp's.
 #
 #   ruby benchmarks/depth.rb [http://127.0.0.1:8080] [--depths 2000,26000] [--seeds 2] [--output FILE.json]
+#   check.cmd speed --text FOLDER [...], in the package
 #
 # The text is llama.cpp's source, from the submodule deps/llama.cpp; --text DIR
 # takes a folder's instead.
@@ -14,6 +15,7 @@ require 'net/http'
 require 'optparse'
 require 'time'
 require 'uri'
+require_relative '../checks/chat_server'
 
 module Depth
   DEPTHS = [2_000, 26_000, 54_000, 118_000, 184_000].freeze
@@ -25,6 +27,30 @@ module Depth
   ].freeze
 
   module_function
+
+  # What the command line asks for.
+  def main(args)
+    options = {depths: DEPTHS, seeds: 2}
+    OptionParser.new do |o|
+      o.banner = 'Usage: ruby benchmarks/depth.rb [http://127.0.0.1:8080] [options]'
+      o.on('--depths LIST', Array, 'Tokens in the context, separated by commas') { |v| options[:depths] = v.map { |n| Integer(n) } }
+      o.on('--seeds N', Integer, 'Answers to each question (default 2)') { |v| options[:seeds] = v }
+      o.on('--text DIR', 'A folder with source code to read') { |v| options[:text] = v }
+      o.on('--output FILE', 'Save everything as JSON') { |v| options[:output] = v }
+    end.parse!(args)
+    server = ChatServer.find(args.first || 'http://127.0.0.1:8080')
+    text = self.text(options[:text])
+    abort 'There is nothing to read: git submodule update --init, or --text DIR with a folder that has source code' if text.empty?
+    result = measure(server.uri.to_s.chomp('/'), text, options[:depths], seeds: options[:seeds]) { $stderr.print '.' }
+    $stderr.puts
+    puts 'tokens loaded   reads tokens/s   writes tokens/s (lowest-highest)   ms/round   tokens/round'
+    result[:depths].each do |d|
+      puts format('%13d   %14.0f   %15.1f (%5.1f-%5.1f)            %8.1f   %12.2f', d[:tokens], d[:read][:rate], d[:rate], d[:lowest], d[:highest], d[:round_ms], d[:tokens_per_round])
+    end
+    File.write(options[:output], JSON.pretty_generate(result)) if options[:output]
+  rescue ArgumentError, OptionParser::ParseError => e
+    abort e.message
+  end
 
   # Source files, one after the other, each with its name.
   def text(dir)
@@ -84,22 +110,4 @@ module Depth
   end
 end
 
-if $PROGRAM_NAME == __FILE__
-  options = {depths: Depth::DEPTHS, seeds: 2}
-  OptionParser.new do |o|
-    o.banner = 'Usage: ruby benchmarks/depth.rb [http://127.0.0.1:8080] [options]'
-    o.on('--depths LIST', Array, 'Tokens in the context, separated by commas') { |v| options[:depths] = v.map { |n| Integer(n) } }
-    o.on('--seeds N', Integer, 'Answers to each question (default 2)') { |v| options[:seeds] = v }
-    o.on('--text DIR', 'A folder with source code to read') { |v| options[:text] = v }
-    o.on('--output FILE', 'Save everything as JSON') { |v| options[:output] = v }
-  end.parse!
-  text = Depth.text(options[:text])
-  abort 'There is nothing to read: git submodule update --init, or --text DIR' if text.empty?
-  result = Depth.measure(ARGV.first || 'http://127.0.0.1:8080', text, options[:depths], seeds: options[:seeds]) { $stderr.print '.' }
-  $stderr.puts
-  puts 'tokens loaded   reads tokens/s   writes tokens/s (lowest-highest)   ms/round   tokens/round'
-  result[:depths].each do |d|
-    puts format('%13d   %14.0f   %15.1f (%5.1f-%5.1f)            %8.1f   %12.2f', d[:tokens], d[:read][:rate], d[:rate], d[:lowest], d[:highest], d[:round_ms], d[:tokens_per_round])
-  end
-  File.write(options[:output], JSON.pretty_generate(result)) if options[:output]
-end
+Depth.main(ARGV) if $PROGRAM_NAME == __FILE__

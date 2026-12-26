@@ -1,7 +1,9 @@
 require 'minitest/autorun'
+require 'fileutils'
 require 'open3'
 require 'rbconfig'
 require 'stringio'
+require 'tmpdir'
 require 'webrick'
 require_relative '../checks/server'
 require_relative 'pretend_server'
@@ -94,6 +96,14 @@ class ServerChecksTest < Minitest::Test
                   'and what was read is still there', 'what was read of it is kept', 'and most of what was read of it', 'which does not read the image again'], failed(output), output
   end
 
+  # As it does when it was told to.
+  def test_a_server_that_keeps_two_conversations
+    good, output = checks(:agent, keeps: 2)
+    refute good
+    assert_equal ['back in the first of three conversations it reads only what is new'], failed(output), output
+    assert_match(/^FAIL .*--cache-sessions/, output)
+  end
+
   def test_an_answer_that_ends_before_the_context
     good, output = checks(:context_end, context: 4096) do |server|
       server.change(/one, two, three|Copy this file/) { |reply, _| reply.update(finish: 'stop') if reply[:text].size > 4000 }
@@ -176,6 +186,23 @@ class ServerChecksTest < Minitest::Test
         assert_match(/\Ano server at .*\n\z/, output)
       ensure
         thread.kill
+      end
+    end
+  end
+
+  # On Windows, Ruby takes a script's name in the console's code page, which may
+  # lack letters of its folder's, and then does not find what the script
+  # requires. check.cmd of the package calls this.
+  def test_all_three_in_a_folder_with_any_name
+    port = TCPServer.open('127.0.0.1', 0) { |server| server.addr[1] }
+    Dir.mktmpdir do |tmp|
+      dir = File.join(tmp, "Jos\u00e9 \u6a21\u578b")
+      FileUtils.mkdir_p(dir)
+      FileUtils.cp_r(%w[checks benchmarks lib].map { |name| File.expand_path("../#{name}", __dir__) }, dir)
+      [[], %w[soak], ['speed', '--text', "#{dir}/lib"]].each do |name, *options|
+        output, status = Open3.capture2e(RbConfig.ruby, '-I', "#{dir}/checks", '-r', 'run', '-e', 'run_check(ARGV)', '--', *name, port.to_s, *options)
+        assert_equal 1, status.exitstatus, output
+        assert_match(/\Ano server at http:\/\/127\.0\.0\.1:#{port}: .*\n\z/, output)
       end
     end
   end
