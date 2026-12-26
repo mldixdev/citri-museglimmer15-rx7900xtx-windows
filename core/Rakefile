@@ -7,6 +7,7 @@ task :chat_ui do
   src = File.expand_path(LLAMA_SRC)
   dest = File.expand_path('build/citri-ui')
   mkdir_p dest
+  rm_rf "#{dest}/dist" # a build that fails must not leave the page of another one
   Dir.chdir(src) do
     sh 'cmake', "-DLLAMA_SOURCE_DIR=#{src}", "-DUI_SOURCE_DIR=#{src}/ui/apps/chat",
        "-DUI_BINARY_DIR=#{dest}", '-DBUILD_UI=ON', '-DHF_ENABLED=OFF',

@@ -1,0 +1,55 @@
+What is in this package, and the license of each part. CREDITS.txt, one folder
+up, says who made what.
+
+start.cmd, citri.cmd, core, engine
+  Citri and its Windows port (MIT)               citri.txt, citri-core.txt
+  The drafts that branch are adapted from
+  Enigma LABZ's patch (MIT)                      enigma-labz.txt
+  engine\benchmarks\strata (MIT)                 strata.txt
+
+engine\build\citri-native
+  llama.cpp and ggml (MIT)                       llama.cpp.txt
+  with JSON for Modern C++ (MIT), Wuffs (MIT
+  and Apache 2.0), llamafile's matrix code
+  (MIT) and xxHash (BSD 2-clause)                json.hpp.txt, wuffs.txt,
+                                                 llamafile.txt, hash.txt
+  Shaderc, SPIRV-Tools and glslang (Apache 2.0,
+  BSD and others)                                shaderc.txt
+  Vulkan's C++ headers (Apache 2.0 and MIT)      vulkan-headers.txt
+  libwebp (BSD 3-clause)                         libwebp.txt
+  The run-time libraries of GCC (GPL 3 with an
+  exception for programs that use them),
+  mingw-w64 and winpthreads (MIT and similar)    gcc-GPL3.txt,
+                                                 gcc-runtime-exception.txt,
+                                                 mingw-w64-runtime.txt,
+                                                 winpthreads.txt
+
+core\build\citri-ui, the chat page
+  llama.cpp's chat page (MIT)                    chat-page.txt
+  Its copy of nerdamer-prime (MIT)               nerdamer-prime.txt
+  The npm packages whose code is in it           chat-page-packages.txt
+  The fonts Llama Sans and Llama Mono (OFL 1.1)  llama-fonts-OFL.txt
+  The llama logos, unchanged but for their
+  colour and format, are from
+  https://github.com/ggml-org/llama-brand
+  (CC BY-NC 4.0, with the permission that
+  follows it)                                    llama-brand.txt
+
+ruby
+  Ruby (BSD 2-clause), with parts by others      ruby.txt, ruby-LEGAL.txt
+  RubyInstaller (BSD 3-clause)                   rubyinstaller.txt
+  OpenSSL (Apache 2.0), libffi (MIT), libyaml
+  (MIT) and zlib (zlib's own)                    openssl.txt, libffi.txt,
+                                                 libyaml.txt, zlib.txt
+  The gems rack and rackup (MIT) and webrick
+  (BSD 2-clause)                                 rack.txt, rackup.txt,
+                                                 webrick.txt
+  ruby\bin\ruby_builtin_dlls\libgmp-10.dll is
+  the GMP library (LGPL 3). You may put another
+  build of it in its place. Its source and how
+  it is built:
+  https://packages.msys2.org/base/mingw-w64-gmp  gmp-LGPL3.txt, which adds to
+                                                 gcc-GPL3.txt
+  ruby\lib\ruby\3.4.0\etc\ssl\cert.pem is
+  Mozilla's list of certificate authorities
+  (MPL 2.0, https://www.mozilla.org/MPL/2.0/)
