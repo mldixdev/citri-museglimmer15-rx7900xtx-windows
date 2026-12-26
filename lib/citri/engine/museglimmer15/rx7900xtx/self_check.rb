@@ -1,7 +1,9 @@
 require 'digest'
 require 'fileutils'
 require 'json'
+require 'openssl'
 require_relative 'base'
+require_relative 'models'
 require_relative 'version'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
@@ -30,59 +32,89 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Checks the rows that the block reads from the card (see
     # MusePromptCache#check_rows): with wanted nil if no check has passed for
     # the key, with true always, and with false never.
-    def run(wanted, key, model)
-      return if wanted == false || (wanted.nil? && passed?(key))
+    def run(wanted, key, model, context)
+      return if wanted == false
+      needed = prompt_tokens+rows.size
       return warn('citri: the graphics card is not checked: there are no known results for this model') unless knows?(model)
+      return if wanted.nil? && passed?(key)
+      return warn("citri: the graphics card is not checked: that takes a context of #{needed.to_s.sub(/(?=\d{3}\z)/, ',')} tokens") if context < needed
       warn "citri: checking what the graphics card computes#{', once for each driver' unless wanted}"
       begin
-        difference = compare(yield.map { |row| row.unpack('L<e') }, rows, tolerance)
+        found = yield.map { |row| row.unpack('L<ex4e') }.map { |id, score, second| [id, score, score-second] }
+        difference = compare(found, rows, tolerance, MusePromptCache::CHECKED)
       rescue Failure => e
-        raise "the graphics card does not compute what it should: #{e.message} (#{key}). The model's answers would be wrong. " \
-              'This port was tested with Adrenalin 26.11.2. If starting again does not help, install that version. ' \
-              '--disable-self-check starts without this check.'
+        raise "the graphics card does not compute what it should: #{e.message} (#{key}). The model's answers would be wrong. #{advice(model)}"
+      rescue RuntimeError => e # from Vulkan
+        raise "the graphics card failed while it was checked: #{e.message} (#{key}). #{advice(model)}"
       end
       warn format('citri: it computes what it should (scores differ by %.3f on average)', difference)
       record(key)
     end
 
-    # Raises Failure unless the rows are the expected ones but for rounding,
-    # which differs from driver to driver and swaps the first two tokens where
-    # they are close. So the leads of the tokens that did not come first count,
-    # in sum, and the mean difference of the scores, which it returns.
-    def compare(found, expected, tolerance)
-      count = expected.size
-      raise Failure, "#{found.size} results instead of #{count}" unless found.size == count
-      wrong = found.index { |_, score| !score.finite? }
-      raise Failure, "the score at position #{wrong+1} of #{count} is #{found[wrong].last}" if wrong
-      others = (0...count).select { |i| found[i].first != expected[i].first }
-      if others.sum { |i| expected[i].last } > tolerance[:lead]
-        clearest = others.max_by { |i| expected[i].last }
-        raise Failure, "another token comes first at #{others.size} of #{count} positions " \
-                       "(position #{clearest+1} is #{found[clearest].first} instead of #{expected[clearest].first})"
-      end
-      mean = found.zip(expected).sum { |(_, score), (_, right, _)| (score-right).abs } / count
-      raise Failure, format('scores differ by %.3f on average, more than %.3f', mean, tolerance[:score]) if mean > tolerance[:score]
-      mean
+    def advice(model)
+      return "#{model} is damaged or another file: delete it and start again to download it" if damaged?(model)
+      'Start again. If that does not help, set the clocks and voltages of the card to their defaults, and then install the driver that ' \
+        'this port was tested with, Adrenalin 26.11.2. --disable-self-check starts without this check'
     end
 
-    # The file that the rows hold for: its size and its first 4 MiB, which
-    # describe the model and where its tensors are.
+    # Raises Failure unless the rows are the expected ones but for rounding,
+    # which differs from driver to driver and swaps the first two tokens where
+    # they are close. A driver may get one kernel of many wrong, so each of the
+    # ways of computing (see MusePromptCache::CHECKED) counts for itself: the
+    # leads of its tokens that did not come first, in sum, and the mean
+    # differences of its scores and of its leads. Returns that of all scores.
+    def compare(found, expected, tolerance, ways)
+      count = expected.size
+      raise Failure, "#{found.size} results instead of #{count}" unless found.size == count
+      wrong = found.index { |_, *numbers| !numbers.all?(&:finite?) }
+      raise Failure, "the scores at position #{wrong+1} of #{count} are no numbers" if wrong
+      pairs = found.zip(expected)
+      ways.flat_map { |way| [way]*way.first }.zip(pairs).group_by(&:first).each { |way, all| compare_way(way, all.map(&:last), tolerance) }
+      mean(pairs, 1)
+    end
+
+    def compare_way((tokens, rows), pairs, tolerance)
+      way = if rows > tokens then "in trees of #{rows}" elsif rows == 1 then 'one at a time' else "#{rows} at a time" end
+      same, others = pairs.partition { |(id, *), (right, *)| id == right }
+      if others.sum { |_, (*, lead)| lead } > tolerance[:lead]
+        (id, *), (right, *) = others.max_by { |_, (*, lead)| lead }
+        raise Failure, "another token comes first at #{others.size} of the #{pairs.size} positions computed #{way} (#{id} instead of #{right})"
+      end
+      [['scores', mean(pairs, 1), tolerance[:score]], ['leads over the second token', mean(same, 2), tolerance[:second]]].each do |what, difference, most|
+        raise Failure, format('%s differ by %.3f on average, more than %.3f, at the positions computed %s', what, difference, most, way) if difference > most
+      end
+    end
+
+    # The mean difference of a column.
+    def mean(pairs, column) = pairs.empty? ? 0.0 : pairs.sum { |found, right| (found[column]-right[column]).abs } / pairs.size
+
+    # The file that the rows hold for, by its size and its first 4 MiB. That
+    # tells it from other models, but does not find damage.
     def model_file(model) = {size: File.size(model), start: Digest::SHA256.hexdigest(File.binread(model, 4 << 20))}
     def knows?(model) = model_file(model) == known[:model]
 
-    # What a pass holds for. driver: its ID and version, as Vulkan gives them.
-    def key(driver, card, kernels: File.join(ROOT, 'build'))
-      number = driver.last
+    # Whether a file that looks like the known model is not the one that Meta
+    # published. It reads all of it.
+    def damaged?(model)
+      warn "citri: reading #{model} to see whether it is whole"
+      OpenSSL::Digest::SHA256.file(model).hexdigest != Models::META_FILES.fetch(Models::PRESETS.fetch(Models::DEFAULT)[:model])[:sha256]
+    end
+
+    # What a pass holds for: a driver (see Compute.driver) and the kernels that
+    # it compiles, of which there are others for a model that is not recoded.
+    def key(driver, recoded, kernels: File.join(ROOT, 'build'))
+      number = driver[:version]
       version = [number >> 22, number >> 12 & 0x3ff, number & 0xfff].join('.')
-      shaders = Dir[File.join(kernels, '*.spv')].sort.map { |file| Digest::SHA256.file(file).hexdigest }
-      "#{VERSION}, #{card}, Vulkan driver #{version}, kernels #{Digest::SHA256.hexdigest(shaders.join)[0, 12]}"
+      shaders = Dir.glob('*.spv', base: kernels).sort.map { |name| Digest::SHA256.file(File.join(kernels, name)).hexdigest }
+      "#{VERSION}, #{driver[:card]}, driver #{driver[:info]}, Vulkan #{version}, compiler #{driver[:cache].unpack1('H8')}, " \
+        "kernels #{Digest::SHA256.hexdigest(shaders.join)[0, 12]}#{', not recoded' unless recoded}"
     end
 
     def record_file = File.join(ENV['LOCALAPPDATA'] || File.join(Dir.home, '.cache'), 'citri-museglimmer15-windows', 'self-check.json')
 
     def passes
-      found = JSON.parse(File.read(record_file))
-      found.is_a?(Array) ? found : []
+      found = JSON.parse(File.read(record_file, encoding: 'UTF-8'))
+      found.is_a?(Array) ? found.grep(String).select(&:valid_encoding?) : []
     rescue SystemCallError, JSON::ParserError
       []
     end

@@ -50,12 +50,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # Whether the card can run the model, before 19 GB are downloaded for it.
   def self.check_gpu(index, model)
     begin
-      Compute.driver(index)
+      card = Compute.driver(index).fetch(:card)
     rescue ArgumentError => e
       raise ArgumentError, "#{e.message.chomp('.')}. #{CARD}"
     rescue RuntimeError => e
       raise ArgumentError, "#{e.message}: install the driver, AMD Software: Adrenalin Edition. #{CARD}"
     end
+    warn "citri: this port was tried only on the Radeon RX 7900 XTX, and this card is another: #{card}" unless card.include?('7900 XTX')
     return unless Models.missing?(model)
     free = Compute.vram_available(index)
     return if free >= LEAST_MEMORY
@@ -125,7 +126,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
                                  ram_mib: budget, storage: storage, images: @images, image_token: @image_token,
                                  share_drafter: build.share, build: build)
     @cache.allocate(@defaults)
-    SelfCheck.run(self_check, SelfCheck.key(MuseGlimmer.driver, @cache.card), model) do
+    SelfCheck.run(self_check, SelfCheck.key(Compute.driver(gpu_index), @model.recode?), model, @context_size) do
       @cache.check_rows(Vocab.tokens(@vocab, SelfCheck.text), SelfCheck.prompt_tokens)
     end
     if @images && @images.device != :cpu && (room = @cache.room_for_images) < @images.gpu_bytes

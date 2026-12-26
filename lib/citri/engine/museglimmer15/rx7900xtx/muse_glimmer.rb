@@ -75,6 +75,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       history
     end
 
+    # No recent tokens for as many rows.
+    def clear_penalty_history(arena, rows)
+      data = [0xffffffff].pack('L<')*(rows*Sampling::HISTORY)
+      arena[@penalty_input*4, data.bytesize] = data
+    end
+
     private
 
     # Consecutive projections of one quantized input into separate outputs
@@ -288,7 +294,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # every AMD GPU it opens.
     def self.driver
       @driver ||= begin
-        Compute.driver(nil)
+        Compute.driver(nil).values_at(:id, :version)
       rescue ArgumentError, RuntimeError
         [nil, 0]
       end

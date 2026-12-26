@@ -149,14 +149,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # so that a context the card cannot hold fails before the first request.
     def allocate(sampling) = bind(prepare_sampling(sampling, []), 0)
 
-    # The name of the graphics card, once allocated.
-    def card = Compute.device_name(@target.context)
-
-    # Every width in which drafts are verified, and single steps.
-    CHECKED_WINDOWS = [16, 8, 7, 6, 5, 4, 3, 2, 1, 8, 4].freeze
+    # The ways in which an answer's tokens are computed: how many at a time,
+    # and in how many rows. Single steps, both sizes of the trees of drafts, in
+    # which each token has a wrong one beside it here, and chains of each width.
+    # Each at least three times, since it also reads what it left in the cache,
+    # and for sixteen tokens or more, since the rounding of a few says little.
+    CHECKED = [[1, 1], [8, 16], [4, 8], *[2, 3, 4, 5, 6, 7, 8, 16].map { |width| [width, width] }]
+              .flat_map { |way| [way]*[(16.0/way.first).ceil, 3].max }.freeze
 
     # For SelfCheck, before any request: reads the first ids as a prompt and
-    # the rest as verified drafts. Returns the target's rows after those (the
+    # the rest in each of these ways. Returns the target's rows after those (the
     # likeliest tokens and their scores), and leaves the context empty.
     def check_rows(ids, prompt_tokens)
       if @share_drafter
@@ -166,16 +168,23 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @target.rewind(0, nil)
       @target.prefill(ids.first(prompt_tokens))
       rest = ids.drop(prompt_tokens)
-      CHECKED_WINDOWS.flat_map do |width|
-        window = rest.shift(width)
-        next [@target.step(window.first)] if width == 1
-        @target.verify(window).tap { @target.commit((0...width).to_a) }
-      end
+      @target.without_penalties { CHECKED.flat_map { |count, rows| check_window(rest.shift(count), rows) } }
     ensure
       @target.rewind(0, nil)
     end
 
     private
+
+    def check_window(ids, rows)
+      return [@target.step(ids.first)] if rows == 1
+      if rows > ids.size
+        parents = [nil] + (1...rows).map { |row| (row-1)/2*2 }
+        path = (0...rows).step(2).to_a
+        ids = ids.flat_map { |id| [id, 0] }
+      end
+      path ||= (0...rows).to_a
+      @target.verify(ids, parents).values_at(*path).tap { @target.commit(path) }
+    end
 
     def prepare_sampling(sampling, ids) = sampling.for_generation(@vocab, ids)
     def begin_prompt

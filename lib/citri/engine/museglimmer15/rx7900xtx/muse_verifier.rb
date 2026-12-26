@@ -407,6 +407,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @pending = nil
     end
 
+    # Runs in which no token is penalized, before any request.
+    def without_penalties
+      history, @history = @history, nil
+      graph, _, arena = @active.last
+      graph.clear_penalty_history(arena, MuseVerifierGraph::MAX_ROWS) if history
+      yield
+    ensure
+      @history = [] if history
+    end
+
     private
 
     # Moves the K/V of the last committed path now, before anything but a run

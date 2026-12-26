@@ -9,8 +9,8 @@ class StartUpTest < Minitest::Test
   Resolved = Class.new(StandardError)
 
   # Starts the engine up to where it would download or open the model.
-  def start(driver: [1, 2], free: 22 * GIB, missing: true, **options)
-    answer = ->(*) { driver.is_a?(Exception) ? raise(driver) : driver }
+  def start(driver: 'AMD Radeon RX 7900 XTX', free: 22 * GIB, missing: true, **options)
+    answer = ->(*) { driver.is_a?(Exception) ? raise(driver) : {id: 1, version: 2, card: driver} }
     Muse::Compute.stub(:driver, answer) do
       Muse::Compute.stub(:vram_available, free) do
         Muse::Models.stub(:missing?, missing) do
@@ -47,7 +47,13 @@ class StartUpTest < Minitest::Test
   end
 
   def test_enough_memory
-    assert_raises(Resolved) { start }
+    assert_silent { assert_raises(Resolved) { start } }
+  end
+
+  # The original runs on it, with a smaller context.
+  def test_a_card_that_nobody_has_tried
+    _, error = capture_io { assert_raises(Resolved) { start(driver: 'AMD Radeon RX 7900 XT') } }
+    assert_match(/\Acitri: [^\n]*tried only on the Radeon RX 7900 XTX[^\n]*AMD Radeon RX 7900 XT\b[^\n]*\n\z/, error)
   end
 
   def test_the_card_that_was_asked_for

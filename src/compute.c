@@ -328,11 +328,13 @@ int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSI
     return rc;
 }
 
-// The Vulkan driver of the GPU citri_create would select: its VkDriverId
-// and driverVersion (for Mesa, VK_MAKE_API_VERSION(0, major, minor, patch)).
-int citri_driver(int gpu_index, uint32_t *driver_id, uint32_t *version, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]) {
+// The Vulkan driver of the GPU citri_create would select: its VkDriverId,
+// driverVersion (for Mesa, VK_MAKE_API_VERSION(0, major, minor, patch)),
+// driverInfo (its release, for AMD's) and the UUID of the pipelines that its
+// compiler makes; and that GPU's name.
+int citri_driver(int gpu_index, CitriDriver *driver, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]) {
     error[0] = 0;
-    *driver_id = *version = 0;
+    *driver = (CitriDriver){0};
     VkInstance instance;
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
@@ -342,11 +344,14 @@ int citri_driver(int gpu_index, uint32_t *driver_id, uint32_t *version, char err
     VkPhysicalDeviceProperties props;
     rc = select_gpu(instance, gpu_index, &gpu, &props, error);
     if (rc == VK_SUCCESS) {
-        VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-        VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
+        VkPhysicalDeviceDriverProperties details = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &details};
         vkGetPhysicalDeviceProperties2(gpu, &props2);
-        *driver_id = driver.driverID;
-        *version = props2.properties.driverVersion;
+        driver->id = details.driverID;
+        driver->version = props2.properties.driverVersion;
+        memcpy(driver->card, props2.properties.deviceName, sizeof(driver->card));
+        memcpy(driver->info, details.driverInfo, sizeof(driver->info));
+        memcpy(driver->cache, props2.properties.pipelineCacheUUID, sizeof(driver->cache));
     }
     vkDestroyInstance(instance, NULL);
     return rc;

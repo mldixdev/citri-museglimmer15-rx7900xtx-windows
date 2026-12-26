@@ -3,13 +3,15 @@
 # it now, or asks llama.cpp's server, run with the same model, for the two
 # likeliest tokens at the same positions and says how far it is from the file.
 #
-#   diagnostics/self-check-results MODEL.gguf LEAD SCORE
+#   diagnostics/self-check-results MODEL.gguf LEAD SCORE SECOND
 #   diagnostics/self-check-results --compare http://127.0.0.1:8080
 #
-# LEAD and SCORE are the tolerances of SelfCheck.compare. Those in the file are
-# four times the most that these ways of computing the same differ by, which
-# leaves room for other drivers: verifying one token at a time, reading eight
-# at a time or in two parts, and all of it with CITRI_MUSE_STEPS=0.
+# LEAD, SCORE and SECOND are the tolerances of SelfCheck.compare. Those in the
+# file are four times the most that the results differ by, for any of the ways
+# in MusePromptCache::CHECKED, when the same is computed otherwise, which leaves
+# room for other drivers: verifying one token at a time, reading eight at a
+# time or in two parts, and all of it with CITRI_MUSE_STEPS=0 or
+# --disable-recode.
 require 'json'
 require 'net/http'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx'
@@ -17,7 +19,7 @@ require_relative '../lib/citri/engine/museglimmer15/rx7900xtx'
 Muse = Citri::Engine::MuseGlimmer15::RX7900XTX
 Check = Muse::SelfCheck
 PROMPT = 3_072 # more than the sliding window's 2,048 positions and its ring's 2,560
-VERIFIED = Muse::MusePromptCache::CHECKED_WINDOWS.sum
+VERIFIED = Muse::MusePromptCache::CHECKED.sum(&:first)
 
 if ARGV.first == '--compare'
   url = ARGV.fetch(1)
@@ -40,7 +42,7 @@ if ARGV.first == '--compare'
   exit(others.sum { |lead, equal, _| equal ? 0 : lead } <= Check.tolerance[:lead])
 end
 
-model, tolerance = ARGV.fetch(0), {lead: Float(ARGV.fetch(1)), score: Float(ARGV.fetch(2))}
+model, tolerance = ARGV.fetch(0), %i[lead score second].zip(ARGV.drop(1)).to_h { |name, number| [name, Float(number)] }
 engine = Muse.new(model: model, draft: false, vision: false, context_size: 8192, self_check: false)
 vocab, cache = engine.instance_variable_get(:@vocab), engine.prompt_cache
 # The start of a source file, cut where it makes exactly the tokens to read.
@@ -53,7 +55,7 @@ found, again = Array.new(2) { cache.check_rows(ids, PROMPT) }
 abort 'The card gave two results for the same text' unless found == again
 engine.close
 rows = found.map do |row|
-  id, score, _, second = row.unpack('L<eL<e')
+  id, score, second = row.unpack('L<ex4e')
   JSON.generate([id, score.round(3), (score-second).round(3)])
 end
 File.write(Check::FILE, <<~KNOWN)

@@ -239,11 +239,17 @@ static VALUE r_vram_available(VALUE self, VALUE index) {
 
 static VALUE r_driver(VALUE self, VALUE index) {
     char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
-    uint32_t id, version;
-    int status = citri_driver(NIL_P(index) ? -1 : NUM2INT(index), &id, &version, error);
+    CitriDriver driver;
+    int status = citri_driver(NIL_P(index) ? -1 : NUM2INT(index), &driver, error);
     if (*error) rb_raise(rb_eArgError, "%s", error);
     if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
-    return rb_ary_new_from_args(2, UINT2NUM(id), UINT2NUM(version));
+    VALUE found = rb_hash_new();
+    rb_hash_aset(found, ID2SYM(rb_intern("id")), UINT2NUM(driver.id));
+    rb_hash_aset(found, ID2SYM(rb_intern("version")), UINT2NUM(driver.version));
+    rb_hash_aset(found, ID2SYM(rb_intern("card")), rb_utf8_str_new_cstr(driver.card));
+    rb_hash_aset(found, ID2SYM(rb_intern("info")), rb_utf8_str_new_cstr(driver.info));
+    rb_hash_aset(found, ID2SYM(rb_intern("cache")), rb_str_new((char *)driver.cache, sizeof(driver.cache)));
+    return found;
 }
 
 static VALUE r_release_region(VALUE self, VALUE region) {
