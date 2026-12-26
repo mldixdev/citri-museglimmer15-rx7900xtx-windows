@@ -21,7 +21,7 @@ It runs **only on a Radeon RX 7900 XTX (24 GB)**, with this one model. You also 
 
 - Windows 11 (x64) and a CPU with AVX2.
 - AMD Software: Adrenalin Edition, with Resizable BAR (Smart Access Memory) on. Tested with **26.11.2** only.
-- 21 GB of disk space, and 17.5 GB of the card's memory free, as Task Manager shows it: close games and other models. The first start does not download the model with less than 16.4 GB free. Later ones with less make the context smaller, and say so.
+- 21 GB of disk space, and 17.5 GB of the card's memory free, as Task Manager shows it: close games and other models. The first start does not download the model with less than 16.4 GB free. Later ones with less make the context smaller, and say so, or do not start if there is far too little.
 - Memory of the PC: it was tested with 64 GB only. The server keeps up to 4 GB of earlier conversations there.
 
 The code also accepts an RX 7900 XT with a smaller context, but nobody has tried that on Windows.
