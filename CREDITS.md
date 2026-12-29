@@ -4,7 +4,7 @@ Who made what is in this repository and in the package, code and ideas alike. If
 
 ## Citri
 
-**[Kazuho Oku](https://github.com/kazuho)** wrote [Citri](https://github.com/kazuho/citri) and its [engine for Muse Glimmer 1.5 on the RX 7900 XTX](https://github.com/kazuho/citri-museglimmer15-rx7900xtx): the server, the prompt cache, the graphs, the shaders and the DFlash2 decoding for Linux (MIT). This port starts from version 0.3.6 of the engine and 0.1.5 of the core, and keeps their history.
+**[Kazuho Oku](https://github.com/kazuho)** wrote [Citri](https://github.com/kazuho/citri) and its [engine for Muse Glimmer 1.5 on the RX 7900 XTX](https://github.com/kazuho/citri-museglimmer15-rx7900xtx): the server, the prompt cache, the graphs, the shaders and the DFlash2 decoding for Linux (MIT). This port starts from version 0.3.6 of the engine and 0.1.5 of the core, and keeps their history. It also has, from 0.4.0, the output head that serves every sampling setting.
 
 These people have code in that history:
 

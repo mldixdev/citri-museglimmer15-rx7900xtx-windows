@@ -156,17 +156,6 @@ class SelfCheckTest < Minitest::Test
     end
   end
 
-  # With temperature 0 or a top-k of 1 there is no second candidate.
-  def test_a_server_with_a_single_candidate
-    in_new_profile do
-      rows = Check.rows.map { |id, score, _| [id, score].pack('L<e') }
-      run = ->(key, found) { capture_io { Check.stub(:knows?, true) { Check.stub(:damaged?, false) { Check.run(nil, key, 'model.gguf', 262_144) { found } } } } }
-      assert_match(/computes what it should/, run.call('driver 1', rows).last)
-      wrong = rows.map { |row| [7, row.unpack1('@4e')].pack('L<e') }
-      assert_match(/another token comes first/, assert_raises(RuntimeError) { run.call('driver 2', wrong) }.message)
-    end
-  end
-
   # There is always a way to start.
   def test_any_other_error_says_how_to_go_on_without_it
     in_new_profile do
@@ -239,10 +228,10 @@ class SelfCheckTest < Minitest::Test
 
   # A target whose rows say which tokens they saw. Its commits may go wrong.
   class Target
-    attr_reader :tokens, :penalties
+    attr_reader :tokens
 
     def initialize(commits: true)
-      @tokens, @commits, @penalties = [7, 7, 7], commits, []
+      @tokens, @commits = [7, 7, 7], commits
     end
 
     def rewind(position, _) = @tokens = @tokens.first(position)
@@ -262,16 +251,9 @@ class SelfCheckTest < Minitest::Test
       @pending = nil
     end
 
-    def without_penalties
-      @off = true
-      yield
-    ensure
-      @off = false
-    end
-
     private
 
-    def saw(ids) = (@penalties << !@off; @tokens+ids)
+    def saw(ids) = @tokens+ids
   end
 
   def check_rows(target)
@@ -286,12 +268,6 @@ class SelfCheckTest < Minitest::Test
     found, right = check_rows(target)
     assert_equal right, found
     assert_empty target.tokens
-  end
-
-  # They would change the scores of a card that computes well.
-  def test_the_servers_penalties_do_not_count
-    check_rows(target = Target.new)
-    refute_includes target.penalties, true
   end
 
   # Where a draft that branches is accepted, K/V move.

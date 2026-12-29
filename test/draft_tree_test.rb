@@ -251,8 +251,8 @@ class DraftTreeTest < Minitest::Test
     graph.instance_variable_set(:@penalty_input, 0)
     write = lambda do |history, ids, parents|
       arena = {}
-      arena.define_singleton_method(:[]=) { |_at, _size, data| store(:rows, data.unpack('L<*').each_slice(M::Sampling::HISTORY).to_a) }
-      graph.write_penalty_history(arena, history, ids, parents)
+      arena.define_singleton_method(:[]=) { |_at, _size, data| store(:rows, data.unpack('L<*').each_slice(M::Sampling::HISTORY+2).to_a) }
+      graph.write_penalties(arena, M::Sampling.new(presence_penalty: 0.5), history, ids, parents)
       arena.fetch(:rows)
     end
     history = (100...164).to_a

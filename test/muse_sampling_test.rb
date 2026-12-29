@@ -44,7 +44,6 @@ class MuseSamplingTest < Minitest::Test
     marks = { '<|message|>' => 1, '<|eom|>' => 2, '<|eot|>' => 3, '<|start|>' => 4 }
     pieces = { 10 => ' to=', 11 => 'self', 12 => 'user', 13 => 'text' }
     settings = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseSampling.new(model: MODEL, temperature: 0.8, reasoning_temperature: 0.4)
-    refute settings.greedy_throughout?
     Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.stub(:tokens, ->(_, text, *) { [marks.fetch(text)] }) do
       Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.stub(:piece, ->(_, id) { pieces.fetch(id) }) do
         tracked = settings.for_generation(:vocab, [])
@@ -61,7 +60,5 @@ class MuseSamplingTest < Minitest::Test
     end
     same = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseSampling.new(model: MODEL, temperature: 0.4, reasoning_temperature: 0.4)
     assert_same same, same.for_generation(:vocab, [])
-    assert Citri::Engine::MuseGlimmer15::RX7900XTX::MuseSampling.new(model: MODEL, temperature: 0, reasoning_temperature: 0).greedy_throughout?
-    refute Citri::Engine::MuseGlimmer15::RX7900XTX::MuseSampling.new(model: MODEL, temperature: 0, reasoning_temperature: 0.5).greedy_throughout?
   end
 end

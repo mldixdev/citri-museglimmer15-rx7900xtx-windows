@@ -39,18 +39,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Layer groups run prompt batches of `batch` tokens; the head runs one.
     # The head returns the greedy token, `candidates` top-k pairs of token
     # and capped logit, or (with neither) the raw logits.
-    def self.groups(model, capacity, greedy: true, batch: 1, candidates: 0, sampling: nil)
+    def self.groups(model, capacity, greedy: true, batch: 1, candidates: 0)
       count = model.metadata.fetch('muse-glimmer.block_count')
       graphs = (0...count).step(LAYERS_PER_GROUP).map do |first|
         new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity, batch: batch)
       end
-      graphs << new(model, [], capacity, logits: true, greedy: greedy, candidates: candidates, sampling: sampling)
+      graphs << new(model, [], capacity, logits: true, greedy: greedy, candidates: candidates)
     end
 
-    def initialize(model, layers, *args, batch: 1, candidates: 0, sampling: nil, **kwargs)
+    def initialize(model, layers, *args, batch: 1, candidates: 0, **kwargs)
       raise ArgumentError, "prompt batches must be at most #{RING_SLACK} tokens" if batch > RING_SLACK
       @last_layer = layers.to_a.last
-      @candidates, @sampling = candidates, sampling
+      @candidates = candidates
       @norm_units = []
       @branch_ops = {}
       super(model, layers, *args, batch: batch, **kwargs)
@@ -59,26 +59,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       mark_independent_projections
     end
 
-    # The recent tokens the penalties apply to, for each row: those of the
-    # row before it, or of its parent in a tree, and its own token.
-    def write_penalty_history(arena, history, ids, parents = nil)
+    # What the head's kernel reads for each row: the recent tokens, which are
+    # those of the row before it, or of its parent in a tree, and its own, and
+    # then the penalties. No row has any without a history, nor do the rows
+    # beyond the ids. Returns the history after the last token.
+    def write_penalties(arena, sampling, history, ids, parents = nil, rows: ids.size)
+      penalties = [sampling&.presence_penalty || 0.0, sampling&.repetition_penalty || 1.0].pack('e2')
+      none = [0xffffffff].pack('L<')*Sampling::HISTORY + penalties
       histories = []
-      rows = ids.each_with_index.map do |id, i|
+      data = Array.new(rows) do |i|
+        next none unless history && i < ids.size
         before = parents && i.positive? ? histories[parents[i]] : history
-        history = (before + [id]).last(Sampling::HISTORY)
+        history = (before + [ids[i]]).last(Sampling::HISTORY)
         histories << history
         unique = history.uniq
-        unique.fill(0xffffffff, unique.size...Sampling::HISTORY)
-      end
-      data = rows.flatten.pack('L<*')
-      arena[@penalty_input*4,data.bytesize] = data
-      history
-    end
-
-    # No recent tokens for as many rows.
-    def clear_penalty_history(arena, rows)
-      data = [0xffffffff].pack('L<')*(rows*Sampling::HISTORY)
+        unique.fill(0xffffffff, unique.size...Sampling::HISTORY).pack('L<*') + penalties
+      end.join
       arena[@penalty_input*4, data.bytesize] = data
+      history
     end
 
     private
@@ -143,20 +141,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
     def input_width = @emb
-    def extra_inputs = @penalty_input ? [[@penalty_input, Sampling::HISTORY]] : []
+    def extra_inputs = @penalty_input ? [[@penalty_input, Sampling::HISTORY+2]] : []
 
     # Sampling sees the scaled and capped logits, as llama.cpp's sampler does.
     def select_output(greedy)
-      penalties = @sampling&.penalties?
-      if @candidates.positive? || penalties
-        scale, cap = meta('logit_scale'), meta('final_logit_softcapping')
-        record(0, (@output_size+63)/64, 23, @output, @output_size, bits(scale), bits(cap))
-      end
-      if penalties
-        @penalty_input = alloc(Sampling::HISTORY)
-        record(0, 1, 42, @output, @penalty_input, bits(@sampling.presence_penalty), bits(@sampling.repetition_penalty))
-      end
       return super if @candidates.zero?
+      scale, cap = meta('logit_scale'), meta('final_logit_softcapping')
+      record(0, (@output_size+63)/64, 23, @output, @output_size, bits(scale), bits(cap))
+      @penalty_input = alloc(Sampling::HISTORY+2)
+      record(0, 1, 42, @output, @penalty_input)
       n = @output_size
       pairs = 0
       loop do

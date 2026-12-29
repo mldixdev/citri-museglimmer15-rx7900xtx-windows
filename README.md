@@ -53,7 +53,7 @@ From a console in the package's folder, `citri.cmd` takes the options:
 - The context is 262,144 tokens unless you say otherwise. 524,288 is the most that was tested; it takes 1.4 GB more of the card's memory.
 - The last line is for agents: with more sessions in the cache, which may take 12 GB of the PC's memory, the main conversation does not have to be read again after a subagent, and calls that the model writes a little wrong are still understood. If your agent answers calls of functions that are not among the request's tools, as when it loads some of them on demand, add `--enable-undeclared-tool-calls`. The arguments of such a call are all strings, because their types are not known; without the option, the call arrives as text.
 - `--disable-vision` starts without images, and `--vision-device cpu` reads them without the card.
-- Unless a request says otherwise, it uses the model's own settings: temperature 1, top-p 0.95 and top-k 64. Another temperature costs nothing. But with `temperature: 0`, another `top_k` or a penalty, the engine has to build its graphs again, which takes about 9 seconds each time that they change from one request to the next.
+- Unless a request says otherwise, it uses the model's own settings: temperature 1, top-p 0.95 and top-k 64. Requests can change them, `temperature: 0` and penalties included, without making the next one wait.
 
 ## What it does not do
 

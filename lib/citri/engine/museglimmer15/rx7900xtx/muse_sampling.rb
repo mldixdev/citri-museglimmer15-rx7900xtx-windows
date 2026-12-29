@@ -95,7 +95,5 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       self
     end
-
-    def greedy_throughout? = [@answer_temperature || @temperature, @reasoning_temperature || @temperature].all?(&:zero?)
   end
 end

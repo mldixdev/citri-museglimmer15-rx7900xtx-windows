@@ -51,11 +51,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       record(key)
     end
 
-    # What the card wrote for a position, as in rows. There is no lead where the
-    # server never needs a second token: for temperature 0 and a top-k of 1.
+    # What the card wrote for a position, as in rows.
     def read(row)
-      id, score, second = row.unpack(row.bytesize < 16 ? 'L<e' : 'L<ex4e')
-      [id, score, second && score-second]
+      id, score, second = row.unpack('L<ex4e')
+      [id, score, score-second]
     end
 
     def advice(model)
@@ -73,7 +72,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def compare(found, expected, tolerance, ways)
       count = expected.size
       raise Failure, "#{found.size} results instead of #{count}" unless found.size == count
-      wrong = found.index { |_, *numbers| !numbers.compact.all?(&:finite?) }
+      wrong = found.index { |_, *numbers| !numbers.all?(&:finite?) }
       raise Failure, "the scores at position #{wrong+1} of #{count} are no numbers" if wrong
       pairs = found.zip(expected)
       ways.flat_map { |way| [way]*way.first }.zip(pairs).group_by(&:first).each { |way, all| compare_way(way, all.map(&:last), tolerance) }
@@ -87,7 +86,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         (id, *), (right, *) = others.max_by { |_, (*, lead)| lead }
         raise Failure, "another token comes first at #{others.size} of the #{pairs.size} positions computed #{way} (#{id} instead of #{right})"
       end
-      [['scores', mean(pairs, 1), tolerance[:score]], ['leads over the second token', mean(same.select { |(*, lead), _| lead }, 2), tolerance[:second]]].each do |what, difference, most|
+      [['scores', mean(pairs, 1), tolerance[:score]], ['leads over the second token', mean(same, 2), tolerance[:second]]].each do |what, difference, most|
         raise Failure, format('%s differ by %.3f on average, more than %.3f, at the positions computed %s', what, difference, most, way) if difference > most
       end
     end

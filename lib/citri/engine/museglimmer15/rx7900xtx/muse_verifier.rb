@@ -23,19 +23,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch(width))
 
     # The head group's word offset of output.weight, which the drafter reads
-    # too. It precedes everything that depends on the sampling settings.
+    # too.
     def head_weight = @weights.fetch('output.weight').first
 
     # Whether sixteen rows read each weight once (muse_verify_int8, for Q4_K
     # with one scale per super-block); other formats take the generic tiles.
     def wide? = !@tiled
 
-    def self.groups(model, capacity, taps:, batch:, candidates:, sampling:, split_temporaries: false)
+    def self.groups(model, capacity, taps:, batch:, candidates: Sampling::CANDIDATES, split_temporaries: false)
       body(model, capacity, taps: taps, batch: batch, split_temporaries: split_temporaries) +
-        [head(model, capacity, candidates: candidates, sampling: sampling)]
+        [head(model, capacity, candidates: candidates)]
     end
 
-    # The layer groups, which do not depend on the sampling settings.
+    # The layer groups.
     def self.body(model, capacity, taps:, batch:, split_temporaries: false)
       count = model.metadata.fetch('muse-glimmer.block_count')
       groups = []
@@ -54,10 +54,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       groups
     end
 
-    # The output head for the sampling settings: candidates top-k pairs and
-    # the penalties.
-    def self.head(model, capacity, candidates:, sampling:)
-      new(model, [], capacity, batch: 16, logits: true, greedy: false, candidates: candidates, sampling: sampling)
+    # The output head, which serves every request: the likeliest candidates
+    # after the penalties, of which a request takes its top-k.
+    def self.head(model, capacity, candidates: Sampling::CANDIDATES)
+      new(model, [], capacity, batch: 16, logits: true, greedy: false, candidates: candidates)
     end
 
     def initialize(model, layers, capacity, taps: [], **kwargs)
@@ -232,14 +232,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # graphs: MuseVerifierGraph.groups, when the caller built them (for a
     # SharedRegion, region:). ring: positions of the feature ring that keeps
     # the taps' rows for a later injection (see ring_store).
-    def self.open(model, capacity, taps:, batch:, candidates:, sampling:, gpu_index: nil, lifetime: nil, graphs: nil,
+    def self.open(model, capacity, taps:, batch:, candidates: Sampling::CANDIDATES, gpu_index: nil, lifetime: nil, graphs: nil,
                   region: nil, ring: nil)
-      graphs ||= MuseVerifierGraph.groups(model, capacity, taps: taps, batch: batch, candidates: candidates, sampling: sampling)
+      graphs ||= MuseVerifierGraph.groups(model, capacity, taps: taps, batch: batch, candidates: candidates)
       rows = Weights::MappedRows.new(model.path, model.tensors.fetch('token_embd.weight'))
       lifetime&.defer { rows.close }
       bind = lambda do |active, device|
         if active.size == graphs.size
-          yield new(active, rows, model, candidates, sampling, batch, device, capacity, track: !!lifetime, ring: ring)
+          yield new(active, rows, model, candidates, batch, device, capacity, track: !!lifetime, ring: ring)
         else
           graph = graphs.fetch(active.size)
           previous = [active.last[1], active.last[0].output] unless active.empty?
@@ -254,7 +254,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       rows&.close unless lifetime
     end
 
-    def initialize(active, rows, model, candidates, sampling, batch, device, capacity, track: false, ring: nil)
+    def initialize(active, rows, model, candidates, batch, device, capacity, track: false, ring: nil)
       @active, @rows, @candidates, @batch, @device = active, rows, candidates, batch, device
       @width = model.metadata.fetch('muse-glimmer.embedding_length')
       @capacity = capacity
@@ -263,7 +263,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       raise 'expected five feature taps or none' unless @taps.empty? || @taps.size == 5
       @ring = ring
       @taps.each { |ctx, _| Compute.check(Compute.side_create(ctx, ring*@width*4)) } if ring
-      @history = [] if sampling&.penalties?
       @tokens = [] if track
       @position = 0
     end
@@ -304,8 +303,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @pending = nil
     end
 
-    def penalty_history=(ids)
-      @history = ids.last(Sampling::HISTORY) if @history
+    # The request's settings, whose penalties apply to the tokens so far and
+    # to those that follow.
+    def sampling=(sampling)
+      @sampling = sampling
+      @history = sampling.penalties? ? plain((@tokens || []).last(Sampling::HISTORY)) : nil
     end
 
     # Prompt batches of the full width, the last one padded by repeating
@@ -407,16 +409,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @pending = nil
     end
 
-    # Runs in which no token is penalized, before any request.
-    def without_penalties
-      history, @history = @history, nil
-      graph, _, arena = @active.last
-      graph.clear_penalty_history(arena, MuseVerifierGraph::MAX_ROWS) if history
-      yield
-    ensure
-      @history = [] if history
-    end
-
     private
 
     # Moves the K/V of the last committed path now, before anything but a run
@@ -484,9 +476,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         a[g.depth*4, depths.bytesize] = depths
         a[g.ancestors*4, ancestors.bytesize] = ancestors if ancestors
       end
-      if head && @history
+      if head && @candidates.positive?
         g, _, a = @active.last
-        history = g.write_penalty_history(a, @history, ids, parents)
+        history = g.write_penalties(a, @sampling, @history, ids, parents, rows: pad)
         @history = history unless @pending
       end
       # Prompt batches (mode 1) take long enough to wait for asleep.
