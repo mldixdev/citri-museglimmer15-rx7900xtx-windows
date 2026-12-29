@@ -240,7 +240,10 @@ module Citri
       openai_error(400, "Unable to #{action} slot: #{e.message}")
     end
 
+    # The log says why, except for paths that are not here, which some programs
+    # ask of every port, and for what failed inside, which it has in full.
     def openai_error(status, message, code = nil)
+      warn "citri: refused with #{status}: #{message}" unless [404, 405, 500].include?(status)
       [status, {'content-type' => 'application/json'},
        [JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})]]
     end

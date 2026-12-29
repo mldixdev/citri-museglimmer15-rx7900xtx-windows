@@ -102,7 +102,7 @@ class OpenAITest < Minitest::Test
     assert_equal 404, get(engine, '/v1/nothing')[0]
     assert_equal 405, get(engine, '/v1/completions')[0]
     env = Rack::MockRequest.env_for('/v1/completions', method: 'POST', input: '{', 'CONTENT_TYPE' => 'application/json')
-    status, _, body = engine.call(env)
+    status, _, body = quiet { engine.call(env) }
     assert_equal [400, 'Invalid JSON'], [status, JSON.parse(body.join).dig('error', 'message')]
     status, _, body = quiet { post(engine, '/v1/completions', model: 'other', prompt: 'x') }
     assert_equal [200, 'fake'], [status, JSON.parse(body.is_a?(Array) ? body.join : body)['model']]
@@ -155,23 +155,38 @@ class OpenAITest < Minitest::Test
     engine = Engine.new
     quiet { 3.times { post(engine, '/v1/completions', prompt: 'x') } }
     assert_equal 3, engine.requests.map { |r, _| r.seed }.uniq.size
-    status, _, body = post(engine, '/v1/completions', prompt: 'x' * 16)
+    status, _, body = quiet { post(engine, '/v1/completions', prompt: 'x' * 16) }
     assert_equal [400, 'prompt has 16 tokens with a context size of 16'], [status, JSON.parse(body).dig('error', 'message')]
   end
 
   def test_rejects_bad_requests_before_streaming
     engine = Engine.new
     [{messages: []}, {prompt: 'x', max_tokens: 0}, {prompt: 'x', stop: 7}, {prompt: 'x', seed: 'one'}].each do |data|
-      status, headers, body = post(engine, data.key?(:prompt) ? '/v1/completions' : '/v1/chat/completions', data.merge(stream: true))
+      status, headers, body = quiet { post(engine, data.key?(:prompt) ? '/v1/completions' : '/v1/chat/completions', data.merge(stream: true)) }
       assert_equal [400, 'application/json', 'invalid_request_error'], [status, headers['content-type'], JSON.parse(body).dig('error', 'type')]
     end
+  end
+
+  # Else nobody knows why an agent got no answer. But some programs ask every
+  # port for paths of theirs, hundreds of times a day.
+  def test_the_log_says_why_a_request_was_refused
+    engine = Engine.new
+    log = ->(path, **data) { capture_io { data.empty? ? get(engine, path) : post(engine, path, data) }.last }
+    assert_equal "citri: refused with 400: prompt has 16 tokens with a context size of 16\n", log.call('/v1/completions', prompt: 'x'*16)
+    assert_equal "citri: refused with 400: seed must be an integer\n", log.call('/v1/completions', prompt: 'x', seed: 'one', stream: true)
+    assert_empty log.call('/v1/nothing')
+    assert_empty log.call('/v1/completions')
+    engine.failure = IOError.new('spill failed')
+    failed = log.call('/v1/completions', prompt: 'x')
+    assert_includes failed, 'spill failed'
+    refute_includes failed, 'refused with'
   end
 
   # Clients ask again without the format when the error names it: Hermes does so
   # for the titles of its conversations.
   def test_names_the_format_that_it_cannot_give
     format = {type: 'json_schema', json_schema: {name: 'title', schema: {type: 'object'}}}
-    status, _, body = post(Engine.new, '/v1/chat/completions', messages: [{role: 'user', content: 'x'}], response_format: format)
+    status, _, body = quiet { post(Engine.new, '/v1/chat/completions', messages: [{role: 'user', content: 'x'}], response_format: format) }
     assert_equal [400, 'response_format is not supported: only text output is'], [status, JSON.parse(body).dig('error', 'message')]
   end
 
@@ -387,7 +402,7 @@ class OpenAITest < Minitest::Test
     assert_equal(-1, task.call)
     quiet { 2.times { post(engine, '/v1/completions', prompt: 'x') } }
     assert_equal 1, task.call
-    post(engine, '/v1/completions', prompt: '') # refused, so it is none
+    quiet { post(engine, '/v1/completions', prompt: '') } # refused, so it is none
     assert_equal 1, task.call
   end
 
@@ -464,7 +479,7 @@ class OpenAITest < Minitest::Test
 
   def test_slot_actions_save_and_restore_sessions
     engine = Engine.new
-    slots = ->(path, body) { post(engine, path, body) }
+    slots = ->(path, body) { quiet { post(engine, path, body) } }
     status, _, body = slots.('/slots/0?action=save', {'filename' => 'kept'})
     assert_equal 501, status
     assert_includes JSON.parse(body).dig('error', 'message'), '--slot-save-path'
@@ -497,7 +512,7 @@ class OpenAITest < Minitest::Test
     assert_equal 'hello', text
     reply = quiet { client.post('/v1/completions', prompt: 'Hi') }
     assert_equal 'hello', reply.dig('choices', 0, 'text')
-    error = assert_raises(Citri::LocalClient::Error) { client.post('/v1/completions', prompt: '') }
+    error = quiet { assert_raises(Citri::LocalClient::Error) { client.post('/v1/completions', prompt: '') } }
     assert_equal 'expected a nonempty text prompt', error.message
   end
 
