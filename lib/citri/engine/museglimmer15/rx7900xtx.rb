@@ -232,20 +232,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     output = nil
     header = conversation ? +''.b : nil
     call_bytes = nil
+    called = nil
     calls = 0
     text = proc { |field| Output.new(stops) { |s| yield field, s } }
     output = text.call(:content) unless conversation
     finish = lambda do
       if call_bytes
         body = call_bytes.force_encoding('UTF-8').scrub
-        if (call = conversation.parse_call(body))
+        if (call = conversation.parse_call(body, called))
           body = ''
           found = [call]
         elsif @tolerant_tool_calls
-          found, body = conversation.parse_calls(body) || [[], body]
+          found, body = conversation.parse_calls(body, called) || [[], body]
         else
           found = []
         end
+        # An agent takes it for the answer and stops. One that the limit of
+        # tokens cut is no mistake of the model.
+        warn "citri: a call of #{called} cannot be read, and goes out as text: #{excerpt(body)}" if found.empty? && timings.predicted_n < limit
         if found.empty? || !body.empty?
           content = text.call(:content)
           throw :stop, 'stop' unless content.write(body)
@@ -274,6 +278,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
             output = text.call(recipient == 'self' ? :reasoning_content : :content)
           else
             call_bytes = +''.b
+            called = recipient
           end
         elsif conversation && (id == @message_end || id == @message_start)
           finish.call
@@ -304,6 +309,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     value.is_a?(Integer) ? value : Integer(value, 10)
   rescue ArgumentError, TypeError
     raise ArgumentError, "#{name} must be an integer"
+  end
+
+  # What the log shows of a text, which may have a whole file in it.
+  def excerpt(text)
+    text.size <= 600 ? text.inspect : "#{text[0, 300].inspect} ... #{text[-300..].inspect} (#{text.size} characters)"
   end
 
   # Where the date's tokens are in a chat, which is the same in all.

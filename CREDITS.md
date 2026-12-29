@@ -15,6 +15,10 @@ These people have code in that history:
 - **[rekaXua](https://github.com/rekaXua)**: staging of uploads and decoding pools.
 - **[Dome C.](https://github.com/dome)**: the `--model-id` option.
 
+And these have some in what this port took from later versions of the original:
+
+- **[unimo-chan](https://github.com/unimo-chan)** and **[Matthew Lenz](https://github.com/matthewlenz)**: more ways to understand a call that the model wrote a little wrong.
+
 ## Code and ideas in the Windows port
 
 - **[rekaXua](https://github.com/rekaXua/citron_windows)** ported Citri's Qwen4 engine to Windows (MIT). This port began from that work: building with RubyInstaller, mapping the model file, refusing a busy port, files that are deleted while open, and the limit of 2 GiB for a buffer. The portable package is adapted from theirs, too.

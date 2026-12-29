@@ -100,36 +100,41 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       text << '<|start|>assistant'
     end
 
-    # A function call from the body of a message to a tool recipient, or nil
+    # A function call from the body of a message to recipient, a tool, or nil
     # when it does not parse or names no function that callable? allows.
-    def parse_call(text)
+    def parse_call(text, recipient = nil)
       match = %r{\A\s*<atem:function_calls>\s*<atem:invoke name="([^"]*)">\s*(.*?)\s*</atem:invoke>\s*</atem:function_calls>\s*\z}m.match(text)
       return unless match
-      name = unescape(match[1])
+      name = named(unescape(match[1]), recipient)
       return unless callable?(name)
       args, rest = arguments(name, match[2], %r{\A<atem:parameter name="([^"]*)">(.*?)</atem:parameter>\s*}m)
       function_call(name, args) if rest.empty?
     end
 
     QUOTED = %q{(?:"([^"]*)"|'([^']*)')}
-    INVOKE = /<\s*atem:\s*invoke\s+name\s*=\s*#{QUOTED}\s*>\s*/
-    INVOKE_END = %r{\A<\s*/\s*atem:\s*invoke\s*>}
-    PARAMETER = %r{\A<\s*atem:\s*parameter\s+name\s*=\s*#{QUOTED}\s*>(.*?)<\s*/\s*atem:\s*parameter\s*>\s*}m
-    BLOCK_TAG = %r{\s*<\s*/?\s*atem:\s*function_calls\s*>\s*}
+    INVOKE = /<\s*atem\s*:\s*invoke(?:(?:\s+name)?\s*=\s*#{QUOTED})?\s*>\s*/
+    INVOKE_END = %r{\A<\s*/\s*atem\s*:\s*invoke\s*>}
+    PARAMETER = %r{\A<\s*atem\s*:\s*parameter\s+name\s*=\s*#{QUOTED}\s*>(.*?)<\s*/\s*atem\s*:\s*parameter\s*>\s*}m
+    BLOCK_TAG = %r{\s*<\s*/?\s*atem\s*:\s*function_calls\s*>\s*}
+    # A block that ends with the call's closing tag again, not its own.
+    BLOCK_END = %r{\A\s*<\s*/\s*atem\s*:\s*invoke\s*>\s*\z}
     # Any other tag, or the start of one at the end of the text.
-    OTHER_TAG = %r{<\s*/?\s*(?:atem:|(?:a(?:t(?:em?)?)?)?\z)}
+    OTHER_TAG = %r{<\s*/?\s*(?:atem\s*:|(?:a(?:t(?:em?)?)?)?\z)}
 
-    # The function calls of a message to a tool recipient that parse_call
-    # refuses, and the text around them: several calls, spaces inside tags,
-    # single quotes, and names with a namespace that no tool has. Nil unless
-    # every call in the message is complete and names a function that
-    # callable? allows, so that no call is lost and none runs with part of its
-    # arguments.
-    def parse_calls(text)
+    # The function calls of a message to recipient that parse_call refuses, and
+    # the text around them: several calls, spaces inside tags, single quotes,
+    # names with a namespace that no tool has, calls with no name, which are the
+    # recipient's, <atem:invoke="name">, and a block closed by a second
+    # </atem:invoke>. Nil unless every call in the message is complete and names
+    # a function that callable? allows, so that no call is lost and none runs
+    # with part of its arguments.
+    def parse_calls(text, recipient = nil)
       calls, around, rest = [], +'', text
       while (invoke = INVOKE.match(rest))
         around << invoke.pre_match
-        name = unescape(invoke[1] || invoke[2])
+        written = invoke[1] || invoke[2]
+        name = written ? named(unescape(written), recipient) : recipient
+        return unless name
         name = name.split('.').last if !@schemas.key?(name) && @schemas.key?(name.split('.').last)
         return unless callable?(name)
         args, rest = arguments(name, invoke.post_match, PARAMETER)
@@ -137,6 +142,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         calls << function_call(name, args)
         rest = closing.post_match
       end
+      # A value cut short at a tag inside it leaves </atem:parameter> here too.
+      rest = '' if around.scan(BLOCK_TAG).size == 1 && rest.match?(BLOCK_END)
       around = (around << rest).gsub(BLOCK_TAG, "\n").strip
       [calls, around] unless calls.empty? || around.match?(OTHER_TAG)
     end
@@ -153,6 +160,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     private
+
+    # The name of a call to recipient. Both name the same function, and only one
+    # of them has its namespace: to=shell with "shell.shell", or
+    # to=functions.shell with "shell".
+    def named(name, recipient)
+      return name if recipient.nil? || @schemas.key?(name)
+      same = @schemas.key?(recipient) ? recipient.split('.').last : recipient
+      name.split('.').last == same ? recipient : name
+    end
 
     # A declared function with a namespace that no tool has is not undeclared:
     # parse_calls takes the namespace off.

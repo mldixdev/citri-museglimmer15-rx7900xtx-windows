@@ -86,6 +86,72 @@ class MuseChatTest < Minitest::Test
      block(invoke, '<atem:invoke>'), 'not a call'].each { |text| assert_nil chat.parse_calls(text), text }
   end
 
+  # The header of a call names its function, too: when only the namespace
+  # differs, or the call has no name, it is that one.
+  def test_the_recipient_names_the_function
+    chat = ->(name, **options) { Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [{'type'=>'function', 'function'=>WEATHER['function'].merge('name'=>name)}], 'auto', reasoning: 'low', **options) }
+    name = ->(call) { call&.dig(:function, :name) }
+    weather = chat.call('get_weather')
+    %w[get_weather.get_weather functions.get_weather].each do |written|
+      assert_equal 'get_weather', name.call(weather.parse_call(block(invoke(written)), 'get_weather'))
+      assert_nil weather.parse_call(block(invoke(written)))
+    end
+    assert_equal 'functions.get_weather', name.call(chat.call('functions.get_weather').parse_call(block(invoke('get_weather')), 'functions.get_weather'))
+    nameless = block(invoke.sub(' name="get_weather"', ''))
+    assert_equal 'get_weather', name.call(weather.parse_calls(nameless, 'get_weather')&.first&.first)
+    # Never one of another name.
+    [['get_weather.other', 'get_weather'], ['other', 'get_weather'], ['other.other', 'other']].each do |written, recipient|
+      assert_nil weather.parse_call(block(invoke(written)), recipient)
+      assert_nil weather.parse_calls(block(invoke(written)), recipient)
+    end
+    [nil, 'other'].each { |recipient| assert_nil weather.parse_calls(nameless, recipient) }
+    # The same of functions that are not among the tools.
+    any = chat.call('get_weather', undeclared: true)
+    assert_equal 'shell', name.call(any.parse_call(block(invoke('shell.shell')), 'shell'))
+    assert_equal 'shell', name.call(any.parse_calls(nameless, 'shell')&.first&.first)
+    assert_equal 'web.shell', name.call(any.parse_call(block(invoke('web.shell')), 'web.shell'))
+    assert_equal 'web.open', name.call(any.parse_call(block(invoke('web.open')), 'shell'))
+  end
+
+  # More slips of long conversations, from the original (#2 and #26 there).
+  def test_parse_calls_rescues_slips
+    chat = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [WEATHER], 'auto', reasoning: 'low')
+    arguments = ->(text) { chat.parse_calls(text, 'get_weather')&.first&.map { |call| JSON.parse(call.dig(:function, :arguments)) } }
+    assert_equal [{'city'=>'Paris'}], arguments.call(block(invoke).gsub('atem:', 'atem :').gsub('<atem', '< atem').gsub('</atem', '</ atem'))
+    # The name without its attribute, and the block closed by the call's tag.
+    city, days = '<atem:parameter name="city">Paris</atem:parameter>', '<atem:parameter name="days">3</atem:parameter>'
+    slipped = "<atem:function_calls>\n<atem:invoke=\"get_weather\">\n#{city}\n#{days}\n</atem:invoke>\n</atem:invoke>"
+    assert_nil chat.parse_call(slipped, 'get_weather')
+    calls, around = chat.parse_calls(slipped, 'get_weather')
+    assert_equal [[{'city'=>'Paris', 'days'=>3}], ''], [calls&.map { |call| JSON.parse(call.dig(:function, :arguments)) }, around]
+    # Only the end of an open block may be wrong, and no value is cut where it
+    # shows the end of a call.
+    ["#{slipped}\n</atem:invoke>", slipped.delete_prefix("<atem:function_calls>\n"),
+     slipped.sub('Paris', "Paris</atem:parameter>\n</atem:invoke>")].each { |text| assert_nil arguments.call(text), text }
+    # A broken parameter leaves the message as text: without it, an argument or
+    # the next call could be lost.
+    ["junk\n#{city}", "#{city}\njunk\n#{days}", %(<atem:parameter name="city">a</atem:parameter> b</atem:parameter>\n#{days}),
+     %(#{city}\n<atem:parameter name="days">3)].each { |text| assert_nil arguments.call(block("<atem:invoke name=\"get_weather\">\n#{text}\n</atem:invoke>")), text }
+    shown = 'see <atem:parameter name="days">3'
+    assert_equal [{'city'=>shown}], arguments.call("Hi\n#{block(invoke('get_weather', shown))}")
+  end
+
+  # Nor does a call of an undeclared function run with part of its arguments.
+  def test_no_undeclared_call_is_cut
+    chat = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [WEATHER], 'auto', reasoning: 'low', undeclared: true)
+    city = '<atem:parameter name="city">Paris</atem:parameter>'
+    ["<atem:invoke name=\"x\">\njunk\n#{city}\n</atem:invoke>", "<atem:invoke>\n#{city}\n<atem:parameter name=\"days\">3\n</atem:invoke>",
+     "<atem:invoke name=\"\">#{city}</atem:invoke>"].each { |text| assert_nil chat.parse_calls(block(text), 'x'), text }
+    [block(invoke('x'), invoke('y', 'Rome')), "<atem:function_calls>\n<atem:invoke>\n#{city}\n</atem:invoke>\n</atem:invoke>"].each do |whole|
+      (1..whole.rindex('</atem:invoke>')).each do |n|
+        cut = whole[0, n]
+        calls, = chat.parse_calls(cut, 'x')
+        # Only a cut right after a call leaves a complete message.
+        assert_equal [(1 if cut.match?(%r{</atem:invoke>\s*\z}))], [calls&.size], cut
+      end
+    end
+  end
+
   # The server maps a Muse turn's messages to reasoning, content and calls.
   START, BODY, ENDING = 900, 901, 902
   PIECES = {START=>'<|start|>', BODY=>'<|message|>', ENDING=>'<|eom|>'}.freeze
@@ -212,6 +278,30 @@ class MuseChatTest < Minitest::Test
     assert_equal [body, nil, 'stop'], ask.call(body, undeclared: true, tool_choice: 'none')
     choice = reply([0, BODY, 1], ['assistant to=preview', body], undeclared: true)
     assert_equal [body, nil], choice['message'].values_at('content', 'tool_calls')
+  end
+
+  # The header's name goes with the call to the client.
+  def test_a_call_under_the_name_of_its_header
+    choice = reply([0, BODY, 1], ['assistant to=get_weather', block(invoke('get_weather.get_weather'))], tools: [WEATHER])
+    assert_equal ['get_weather', 'tool_calls'], [choice.dig('message', 'tool_calls', 0, 'function', 'name'), choice['finish_reason']]
+    choice = reply([0, BODY, 1], ['assistant to=get_weather', block(invoke.sub(' name="get_weather"', ''))], tools: [WEATHER], tolerant: true)
+    assert_equal ['get_weather', 'tool_calls'], [choice.dig('message', 'tool_calls', 0, 'function', 'name'), choice['finish_reason']]
+  end
+
+  # An agent takes such a text for the answer and stops. Not those that the
+  # limit of tokens cut, nor what the user may be meant to see.
+  def test_the_log_shows_a_call_that_cannot_be_read
+    log = ->(to, text, **options) { capture_io { reply([0, BODY, 1], ["assistant to=#{to}", text], tools: [WEATHER], **options) }.last.lines.grep_v(/chatcmpl/).join }
+    broken = %(<atem:invoke name="get_weather">\n<atem:parameter name="city">Paris)
+    [false, true].each { |tolerant| assert_equal "citri: a call of get_weather cannot be read, and goes out as text: #{broken.inspect}\n", log.call('get_weather', broken, tolerant: tolerant) }
+    assert_empty log.call('get_weather', block(invoke))
+    assert_empty log.call('user', broken)
+    assert_empty log.call('get_weather', broken, max_tokens: 3)
+    # One may carry a whole file.
+    long = log.call('get_weather', "#{broken}#{'x'*9000}the end")
+    assert_includes long, 'name=\"city\">Paris'
+    assert_match(/the end" \(#{broken.size+9007} characters\)\n\z/, long)
+    assert_operator long.size, :<, 1000
   end
 
   # Clients that ask for no reasoning, as for a title, get the least there is.
