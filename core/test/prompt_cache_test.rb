@@ -314,6 +314,128 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  # Asks c with a prompt whose system message ends at system_end, and returns the
+  # tokens that it did not have to read.
+  def chat(c, ids, system_end)
+    c.generate(ids, 0, sampling: nil, seed: 1, reuse: true, system_end: system_end)
+    c.cached_tokens
+  end
+
+  def positions(c) = c.instance_variable_get(:@checkpoints).keys
+  def parked(c) = c.instance_variable_get(:@parked)
+
+  # Notes the stops of c's prefill.
+  def stops_of(c)
+    [].tap { |stops| c.define_singleton_method(:prefill_segment) { |ids, pos, stop, timings| stops << stop; super(ids, pos, stop, timings) } }
+  end
+
+  def test_a_new_conversation_goes_on_from_the_system_message
+    each_storage do |storage|
+      # Before the first multiple of SPACING, and past others.
+      [3000, 11_000, 17_000].each do |size|
+        c = cache(storage: storage)
+        stops = stops_of(c)
+        system = Array.new(size) { |i| i % 7 }
+        first = system + [10]*900
+        assert_equal 0, chat(c, first, size)
+        assert_includes stops, size
+        assert_equal size, chat(c, system + [11]*900, size)
+        assert_equal size, chat(c, system + [12]*900, size)
+        # It stays when a conversation grows.
+        [9000, 30_000, 70_000].each { |n| chat(c, system + [12]*n, size) }
+        assert_includes positions(c), size
+        assert_equal size, chat(c, system + [13]*900, size)
+        # The conversations are all still there, though most of the short ones
+        # is the system message that they share with the next.
+        assert_equal first.size-1, chat(c, first, size)
+        c.close
+      end
+      nil
+    end
+  end
+
+  # The other checkpoints are those that there are without it.
+  def test_the_system_message_adds_one_checkpoint
+    prompts = [100, 9000, 20_000, 60_000, 60_500, 90_000].map { |n| [1]*3000 + [2]*n }
+    tables = [nil, 3000].map do |system_end|
+      c = cache
+      prompts.map do |ids|
+        chat(c, ids, system_end)
+        positions(c).sort
+      end
+    ensure
+      c&.close
+    end
+    assert_equal tables[0], tables[1].map { |table| table - [3000] }
+    assert(tables[1].all? { |table| table.include?(3000) })
+  end
+
+  def test_when_there_is_no_checkpoint_of_the_system_message
+    shortest = Citri::PromptCache::SHORTEST_SYSTEM
+    [[nil], [0], [shortest-1], [4999], [5000], [9000], [3000, {reuse: false}], [3000, {ram_mib: 0}]].each do |system_end, options = {}|
+      c = cache(ram_mib: options.fetch(:ram_mib, 1))
+      stops = stops_of(c)
+      c.generate([1]*5000, 0, sampling: nil, seed: 1, reuse: options.fetch(:reuse, true), system_end: system_end)
+      assert_equal [4999], stops, [system_end, options].inspect
+    ensure
+      c&.close
+    end
+    c = cache
+    stops = stops_of(c)
+    chat(c, [1]*5000, shortest)
+    assert_equal [shortest, 4999], stops
+  ensure
+    c&.close
+  end
+
+  def test_the_question_edge_after_a_long_system_message
+    c = cache
+    prompt = [1]*17_001 + [2]*6000
+    assert_equal 0, chat(c, prompt + [3]*50, 17_001)
+    edge = 17_001 + 11*512
+    assert_equal edge, chat(c, prompt + [4]*50, 17_001)
+    assert_equal edge, chat(c, prompt + [5]*50, 17_001)
+  ensure
+    c&.close
+  end
+
+  # Of a long parked conversation, a new one takes the system message alone. That
+  # is no use of the long one, which keeps its place among those to go.
+  def test_a_long_parked_conversation_lends_its_system_message
+    each_storage do |storage|
+      c = cache(storage: storage, sessions: 4)
+      long = [1]*3000 + [2]*60_000
+      chat(c, long, 3000)
+      chat(c, [5]*3000 + [6]*2000, 3000)
+      chat(c, [7]*3000 + [8]*2000, 3000)
+      assert_equal 3000, chat(c, [1]*3000 + [3]*500, 3000)
+      assert_equal [1, 5, 7], parked(c).map { |entry| entry.tokens.first }
+      assert_equal long.size-1, chat(c, long, 3000)
+      c
+    end
+  end
+
+  # When the budget is short, the other checkpoints of a conversation go before
+  # that of its system message, in the card and out of it.
+  def test_the_system_message_outlasts_the_other_checkpoints
+    each_storage do |storage|
+      target = Target.new
+      def target.state_bytes = 1_000_000
+      def target.snapshot = [[[position,@tokens.sum].pack('Q2').ljust(1_000_000, '.')],@tokens.last]
+      c = cache(target, storage: storage)
+      c.instance_variable_set(:@budget, 3_500_000)
+      long = [1]*3000 + [2]*57_000
+      chat(c, long, 3000)
+      assert_equal 3, positions(c).size
+      assert_equal [3000, 59_999], positions(c).values_at(0, -1)
+      # Parked, there is room for its end, its K/V and one more, whatever the
+      # system message of the request that takes its place.
+      chat(c, [9], nil)
+      assert_equal [3000, 59_999], parked(c).last.checkpoints.keys
+      c
+    end
+  end
+
   # A target whose K/V files may be named and hold more after the K/V, as a
   # saved session does; the engines read their K/V from offset 0.
   class SessionTarget < Target

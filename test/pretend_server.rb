@@ -33,8 +33,10 @@ class PretendServer
 
   attr_reader :address
 
-  def initialize(context: 262_144, vision: true, keeps: 4, props: {default_generation_settings: {n_ctx: context}, modalities: {vision: vision}})
-    @context, @keeps, @props = context, keeps, JSON.generate(props)
+  # keeps: how many conversations. instructions: whether a new one goes on from
+  # the system message of another.
+  def initialize(context: 262_144, vision: true, keeps: 4, instructions: true, props: {default_generation_settings: {n_ctx: context}, modalities: {vision: vision}})
+    @context, @keeps, @instructions, @props = context, keeps, instructions, JSON.generate(props)
     @kept, @changes, @lock = [], [], Mutex.new
     @server = TCPServer.new('127.0.0.1', 0)
     @address = "http://127.0.0.1:#{@server.addr[1]}"
@@ -121,6 +123,7 @@ class PretendServer
     bytes = text.b
     before, cached = @kept.map { |kept| [kept, kept.points.select { |point| point*4 <= same(kept.text, bytes) }.max] }.max_by(&:last)
     done = cached ||= 0
+    system = bytes.index('<user>').to_i/4
     until done == text.size/4
       still_there(client)
       step = [STEP, text.size/4-done].min
@@ -129,8 +132,9 @@ class PretendServer
     end
     cached
   ensure
-    @kept.delete(before) if cached.positive?
-    @kept = [*@kept, Kept.new(bytes, [*(0..done).step(8192), (done if done == text.size/4)].compact)].last(@keeps)
+    @kept.delete(before) if cached > system # else it is another conversation's, too
+    points = [*(0..done).step(8192), (done if done == text.size/4), (system if @instructions && system <= done)].compact
+    @kept = [*@kept, Kept.new(bytes, points)].last(@keeps)
   end
 
   # How much of the start is the same.

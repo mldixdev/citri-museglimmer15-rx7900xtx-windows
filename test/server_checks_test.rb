@@ -92,8 +92,15 @@ class ServerChecksTest < Minitest::Test
   def test_a_server_that_keeps_nothing
     good, output = checks(:agent, :conversation, :cancelled, :images, keeps: 0)
     refute good
-    assert_equal ['each turn reads only what is new', 'back in the first of three conversations it reads only what is new', 'each turn reads only what is new',
-                  'and what was read is still there', 'what was read of it is kept', 'and most of what was read of it', 'which does not read the image again'], failed(output), output
+    assert_equal ['each turn reads only what is new', 'back in the first of three conversations it reads only what is new',
+                  'a new chat reads only what follows the same instructions', 'each turn reads only what is new', 'and what was read is still there',
+                  'what was read of it is kept', 'and most of what was read of it', 'which does not read the image again'], failed(output), output
+  end
+
+  def test_a_server_that_reads_the_same_instructions_again
+    good, output = checks(:agent, instructions: false)
+    refute good
+    assert_equal ['a new chat reads only what follows the same instructions'], failed(output), output
   end
 
   # As it does when it was told to.

@@ -165,6 +165,9 @@ class Checks
     main += [third.message, *third.calls.map { |call| result(call, 'lib/cache.rb:12: def rewind') }]
     reads_only_new('back in the first of three conversations it reads only what is new', [third, ask(main)],
                    'the server keeps four conversations unless --cache-sessions or --cache-size says otherwise')
+    # As a new session, or a second subagent of the same kind.
+    fresh = ask([system, *question])
+    check('a new chat reads only what follows the same instructions', fresh.cached > fresh.prompt-64, fresh.reused)
     %w[medium high xhigh].each(&effort)
   end
 
