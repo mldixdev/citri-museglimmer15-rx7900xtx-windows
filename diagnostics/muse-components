@@ -164,7 +164,7 @@ def components(mode)
      ['norm units', ['muse_norm_scalar', *%w[attn_norm post_attention_norm post_ffw_norm output_norm].map { |t| "muse_norm_scalar #{t}" }]],
      ['SwiGLU quantization', ['op 26', 'op 33']],
      ['Q/K norms', ['op 5 attn_q_norm', 'op 5 attn_k_norm']],
-     ['rotary, cache and others', ['op 28', 'op 13', 'op 29', 'prepare post_ffw_norm', 'op 12', 'op 10', 'op 0', 'op 23', 'op 32']]]
+     ['rotary, cache and others', ['op 28', 'op 13', 'op 29', 'prepare post_ffw_norm', 'op 12', 'op 10', 'op 0', 'op 23', 'op 42', 'op 32']]]
   when 'verify'
     [['gate+up', [gate], %w[ffn_gate ffn_up]],
      ['ffn_down', [proj['ffn_down']], %w[ffn_down]],
@@ -175,7 +175,7 @@ def components(mode)
                       muse_window_attention muse_full_attention8 muse_merge_attention muse_merge_attention16]],
      ['norm units', ['muse_norm_scalar', *%w[attn_norm post_attention_norm post_ffw_norm output_norm].map { |t| "muse_norm_scalar #{t}" }]],
      ['SwiGLU and input quantization', ['op 34', 'op 26', 'op 30', 'op 27']],
-     ['rotary, cache and others', ['op 28', 'op 5', 'op 13', 'op 29', 'op 0', 'prepare_prompt', 'op 12', 'op 10', 'op 23', 'op 32']]]
+     ['rotary, cache and others', ['op 28', 'op 5', 'op 13', 'op 29', 'op 0', 'prepare_prompt', 'op 12', 'op 10', 'op 23', 'op 42', 'op 32']]]
   when 'prefill'
     m = ->(t) { "muse_matrix_int8 #{t}" }
     [['gate+up', ['muse_matrix_swiglu ffn_gate'], %w[ffn_gate ffn_up]],

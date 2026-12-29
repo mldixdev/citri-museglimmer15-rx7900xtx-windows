@@ -2,7 +2,7 @@
 
 Meta's Muse Glimmer 1.5 30B on one Radeon RX 7900 XTX with Windows 11, fast enough for daily work with a coding agent.
 
-This is an unofficial, experimental port of [Citri](https://github.com/kazuho/citri), the engine that Kazuho Oku wrote for this model and this card on Linux. It is based on version 0.3.6, and adds kernels for AMD's Windows driver, drafts that branch or are copied from the context, and a portable package. (A draft is a guess at the next tokens, which the model then checks.) The original has had branching drafts of its own since 0.3.7, and what it has added since then, such as answering several requests at a time, is not here. Please report problems [here](https://github.com/mldixdev/citri-museglimmer15-rx7900xtx-windows/issues), not to Kazuho Oku.
+This is an unofficial, experimental port of [Citri](https://github.com/kazuho/citri), the engine that Kazuho Oku wrote for this model and this card on Linux. It is based on version 0.3.6, and adds kernels for AMD's Windows driver, drafts that branch or are copied from the context, and a portable package. (A draft is a guess at the next tokens, which the model then checks.) The original has had branching drafts of its own since 0.3.7, and most of what it has added since then, such as answering several requests at a time, is not here. Please report problems [here](https://github.com/mldixdev/citri-museglimmer15-rx7900xtx-windows/issues), not to Kazuho Oku.
 
 | Tokens in the context | Reads, tokens/s | Writes, tokens/s |
 | ---: | ---: | ---: |

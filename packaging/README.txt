@@ -45,7 +45,7 @@ citri.cmd takes the options:
 
   .\citri.cmd --help
   .\citri.cmd --listen 9000 --context-size 524288
-  .\citri.cmd --listen --cache-sessions 8 --cache-size 12288
+  .\citri.cmd --listen --cache-sessions 32 --cache-size 12288
 
 The context is 262,144 tokens unless you choose another; 524,288 is the most
 that was tested. With an agent, more cached sessions keep the main

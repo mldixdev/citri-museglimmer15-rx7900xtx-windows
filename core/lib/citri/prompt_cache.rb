@@ -219,7 +219,7 @@ module Citri
     def release_graph
       join_pending_snapshot
       release_device
-      @configuration = @target = @drafter = nil
+      @target = @drafter = nil
       self.checkpoints = {}
     end
 
