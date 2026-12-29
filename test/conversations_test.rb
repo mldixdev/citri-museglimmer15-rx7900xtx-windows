@@ -83,21 +83,29 @@ class ConversationsTest < Minitest::Test
     c, = cache(true)
     long = [3]*20_000
     ask(c, chat(28, long))
-    assert_equal chat(28, long, 4, 5), c.with_its_date(chat(29, long, 4, 5), DATE)
+    assert_equal chat(28, long, 4, 5), dated(c, chat(29, long, 4, 5))
     # Also out of the card, and when an answer was read in another way.
     ask(c, chat(29, [6]*100))
-    assert_equal chat(28, long[...-9], 7), c.with_its_date(chat(29, long[...-9], 7), DATE)
-    # What was read with today's date goes on with that.
-    ask(c, chat(29, long, 4))
-    assert_equal chat(29, long, 4, 5), c.with_its_date(chat(29, long, 4, 5), DATE)
-    assert_equal chat(29, long, 8), c.with_its_date(chat(29, long, 8), DATE)
+    assert_equal chat(28, long[...-9], 7), dated(c, chat(29, long[...-9], 7))
+    # What was read with today's date goes on with that, whichever came first.
+    ask(c, chat(28, long, 9))
+    ask(c, chat(29, long, 9))
+    [[4, 5], [9, 5], [8]].each { |rest| assert_equal chat(29, long, *rest), dated(c, chat(29, long, *rest)) }
+    # Only those with its key are there for it.
+    assert_equal chat(29, long, 4), dated(c, chat(29, long, 4), key: 'other')
   end
+
+  # In front of the system message's end, all may be alike.
+  def dated(c, ids, talk: 40, key: nil) = c.with_its_date(ids, DATE, talk, key)
 
   # Reading a short one again takes some seconds, and tells it the day.
   def test_other_chats_have_the_date_of_today
     c, = cache(true)
-    assert_equal chat(29, 5), c.with_its_date(chat(29, 5), DATE)
+    assert_equal chat(29, 5), dated(c, chat(29, 5))
     ask(c, chat(28, [3]*16_000))
-    [chat(29, [3]*16_000, 4), chat(29, [4]*20_000), [1]*20, [2]*20_000].each { |ids| assert_equal ids, c.with_its_date(ids.dup, DATE) }
+    [chat(29, [3]*16_000, 4), chat(29, [4]*20_000), [1]*20, [2]*20_000].each { |ids| assert_equal ids, dated(c, ids.dup) }
+    # Long instructions are no conversation.
+    ask(c, chat(28, [3]*30_000))
+    assert_equal chat(29, [3]*25_000, 4), dated(c, chat(29, [3]*25_000, 4), talk: 25_036)
   end
 end

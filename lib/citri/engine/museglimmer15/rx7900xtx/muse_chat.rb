@@ -133,7 +133,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       while (invoke = INVOKE.match(rest))
         around << invoke.pre_match
         written = invoke[1] || invoke[2]
-        name = written ? named(unescape(written), recipient) : recipient
+        # The header names the first call only.
+        name = written ? named(unescape(written), recipient) : (recipient if calls.empty?)
         return unless name
         name = name.split('.').last if !@schemas.key?(name) && @schemas.key?(name.split('.').last)
         return unless callable?(name)
@@ -161,13 +162,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     private
 
-    # The name of a call to recipient. Both name the same function, and only one
-    # of them has its namespace: to=shell with "shell.shell", or
-    # to=functions.shell with "shell".
+    # The function that a call to recipient names. That is recipient if it is
+    # one of the tools and only one of both names has a namespace (to=shell with
+    # "functions.shell", or the other way round), and else if the namespace is
+    # the name again ("shell.shell"): "jira.search" is not github.search.
     def named(name, recipient)
       return name if recipient.nil? || @schemas.key?(name)
-      same = @schemas.key?(recipient) ? recipient.split('.').last : recipient
-      name.split('.').last == same ? recipient : name
+      bare, other = [name, recipient].map { |full| full.split('.').last }
+      same = @schemas.key?(recipient) ? bare == other && [name, recipient].include?(bare) : name == "#{recipient}.#{recipient}"
+      same ? recipient : name
     end
 
     # A declared function with a namespace that no tool has is not undeclared:

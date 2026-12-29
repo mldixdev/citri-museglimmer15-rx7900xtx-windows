@@ -228,7 +228,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # completions stream every token.
   def complete(prepared, request, limit, timings)
     ids, conversation, stops = prepared.ids, prepared.conversation, request.stops
-    ids = @cache.with_its_date(ids, @date) if request.reuse && conversation&.answered?
+    # Every chat starts with a system message, which ends at the first <|eot|>:
+    # the text of messages has none.
+    system_end = ids.index(@turn_end)&.succ if conversation
+    ids = @cache.with_its_date(ids, @date, system_end, request.cache_key) if request.reuse && conversation&.answered?
     output = nil
     header = conversation ? +''.b : nil
     call_bytes = nil
@@ -264,9 +267,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       output&.finish
       output = nil
     end
-    # Every chat starts with a system message, which ends at the first <|eot|>:
-    # the text of messages has none.
-    system_end = ids.index(@turn_end)&.succ if conversation
     reason = with_images_of(prepared) { catch(:stop) do
       @cache.generate(ids, limit, sampling: prepared.sampling, seed: request.seed, reuse: request.reuse, system_end: system_end,
                       key: request.cache_key, timings: timings) do |id|

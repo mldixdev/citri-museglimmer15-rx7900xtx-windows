@@ -99,18 +99,23 @@ class MuseChatTest < Minitest::Test
     assert_equal 'functions.get_weather', name.call(chat.call('functions.get_weather').parse_call(block(invoke('get_weather')), 'functions.get_weather'))
     nameless = block(invoke.sub(' name="get_weather"', ''))
     assert_equal 'get_weather', name.call(weather.parse_calls(nameless, 'get_weather')&.first&.first)
+    # It names the first call only.
+    assert_nil weather.parse_calls(block(invoke, invoke.sub(' name="get_weather"', '')), 'get_weather')
     # Never one of another name.
     [['get_weather.other', 'get_weather'], ['other', 'get_weather'], ['other.other', 'other']].each do |written, recipient|
       assert_nil weather.parse_call(block(invoke(written)), recipient)
       assert_nil weather.parse_calls(block(invoke(written)), recipient)
     end
     [nil, 'other'].each { |recipient| assert_nil weather.parse_calls(nameless, recipient) }
-    # The same of functions that are not among the tools.
-    any = chat.call('get_weather', undeclared: true)
-    assert_equal 'shell', name.call(any.parse_call(block(invoke('shell.shell')), 'shell'))
+    # The same of functions that are not among the tools, if the namespace is
+    # the name again: any other may be one of its own.
+    any = chat.call('github.search', undeclared: true)
+    [['shell.shell', 'shell', 'shell'], ['web.shell', 'web.shell', 'web.shell'], ['web.shell', 'shell', 'web.shell'], ['web.open', 'shell', 'web.open'],
+     ['search', 'github.search', 'github.search'], ['jira.search', 'github.search', 'jira.search']].each do |written, recipient, expected|
+      assert_equal expected, name.call(any.parse_call(block(invoke(written)), recipient)), written
+      assert_equal expected, name.call(any.parse_calls(block(invoke(written)), recipient)&.first&.first), written
+    end
     assert_equal 'shell', name.call(any.parse_calls(nameless, 'shell')&.first&.first)
-    assert_equal 'web.shell', name.call(any.parse_call(block(invoke('web.shell')), 'web.shell'))
-    assert_equal 'web.open', name.call(any.parse_call(block(invoke('web.open')), 'shell'))
   end
 
   # More slips of long conversations, from the original (#2 and #26 there).
@@ -212,17 +217,17 @@ class MuseChatTest < Minitest::Test
   # A conversation that goes on asks for the date that it began with; a new one
   # begins today.
   def test_the_date_of_a_conversation
-    {'user' => [5, 6, 7], 'assistant' => [5, 60, 7]}.each do |role, expected|
+    [['user', true, [5, 6, 903]], ['assistant', true, [5, 60, 903]], ['assistant', false, [5, 6, 903]]].each do |role, reuse, expected|
       server = Citri::Engine::MuseGlimmer15::RX7900XTX.allocate
       given = nil
       cache = Object.new
       cache.define_singleton_method(:generate) { |ids, _limit, **| given = ids }
       cache.define_singleton_method(:cached_tokens) { 0 }
-      cache.define_singleton_method(:with_its_date) { |ids, date| ids.dup.tap { |changed| changed[date] = 60 } }
+      cache.define_singleton_method(:with_its_date) { |ids, date, system_end, key| [system_end, key] == [3, 'k'] ? ids.dup.tap { |changed| changed[date] = 60 } : raise }
       {cache: cache, date: 1..1, turn_end: 903}.each { |k, v| server.instance_variable_set(:"@#{k}", v) }
       conversation = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}, {'role'=>role, 'content'=>'Hm'}], [], 'auto', reasoning: 'low')
-      prepared = Citri::Engine::MuseGlimmer15::RX7900XTX::Prepared.new([5, 6, 7], nil, conversation, {})
-      server.complete(prepared, Citri::OpenAI::Request.new(stops: [], reuse: true), 0, Citri::OpenAI::Timings.new) {}
+      prepared = Citri::Engine::MuseGlimmer15::RX7900XTX::Prepared.new([5, 6, 903], nil, conversation, {})
+      server.complete(prepared, Citri::OpenAI::Request.new(stops: [], reuse: reuse, cache_key: 'k'), 0, Citri::OpenAI::Timings.new) {}
       assert_equal expected, given
     end
   end
