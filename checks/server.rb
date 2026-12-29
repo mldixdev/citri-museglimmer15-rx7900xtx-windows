@@ -232,6 +232,13 @@ class Checks
     check('temperature 0', count.text.gsub(/\s/, '').include?((1..40).to_a.join(',')), count.text)
     waits = [count, *others].map { |reply| reply.first || Float::INFINITY }
     check('other settings do not make it wait', waits.max < 3, "first text after #{waits.map { |s| s.round(1) }.join(', ')} s")
+    # A text that repeats itself, and the same with so large a penalty that no
+    # token comes twice among 64.
+    plain, penalized = [{}, {presence_penalty: 100}].map do |options|
+      @server.complete('one, two, three, '*8, max_tokens: 40, **LIKELIEST, **options).text
+    end
+    repeats = ->(text) { text.match?(/(.{4,}?)\1\1/m) }
+    check('a penalty keeps it from repeating', repeats.call(plain) && !penalized.empty? && !repeats.call(penalized), penalized)
   end
 
   def copy_request(text) = [user("Copy this file exactly as it is, without a word of yours, in a block of code:\n```ruby\n#{text}\n```")]

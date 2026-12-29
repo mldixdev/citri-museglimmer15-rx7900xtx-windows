@@ -150,6 +150,7 @@ class PretendServer
     reply[:wait] = 0.03 if question.include?('VERSION.txt')
     Array(request[:stop]).each { |stop| reply[:text] = reply[:text].split(stop, 2).first }
     reply.update(text: reply[:text][0, room*4], finish: 'length') if reply[:text].size > room*4
+    reply[:text] = +'No word comes again.' if request[:presence_penalty].to_f >= 100
     @changes.each { |change| change[2].call(reply, change[1] += 1) if question.match?(change[0]) }
     reply
   end

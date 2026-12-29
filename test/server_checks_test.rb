@@ -104,6 +104,12 @@ class ServerChecksTest < Minitest::Test
     assert_match(/^FAIL .*--cache-sessions/, output)
   end
 
+  def test_a_server_that_ignores_penalties
+    good, output = checks(:settings) { |server| server.change(/one, two, three/) { |reply, _| reply[:text] = 'one, two, three, '*9 } }
+    refute good
+    assert_equal ['a penalty keeps it from repeating'], failed(output), output
+  end
+
   # As one that loads the model again for each change.
   def test_a_server_that_waits_for_other_settings
     good, output = checks(:settings) { |server| server.change(/from 1 to 40/) { |reply, times| reply[:before] = 3.1 if times == 2 } }
