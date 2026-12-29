@@ -112,6 +112,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The VRAM that the image encoder could have, moving the drafter out.
     def room_for_images = Compute.vram_available(@gpu_index) + (@region && !@released ? @region.bytes : 0)
 
+    # With fewer tokens than this in common, a chat is read again on another day.
+    LONG = 16_384
+
+    # ids, or what they would have been on the day when the conversation began
+    # that they go on from, if it is a long one. A chat starts with the date: on
+    # another day, nothing that was read of it could be used, and to read 300,000
+    # tokens again takes five minutes. date: where the date's tokens are.
+    def with_its_date(ids, date)
+      from, to = date.begin, date.end+1
+      known = [@target&.tokens, *@parked.map(&:tokens)].compact.select { |tokens| tokens[0, from] == ids[0, from] }
+      return ids if known.all? { |tokens| tokens[date] == ids[date] }
+      shared, tokens = known.map { |tokens| [(to...tokens.size).find { |i| tokens[i] != ids[i] } || tokens.size, tokens] }
+                            .max_by { |n, tokens| [n, tokens[date] == ids[date] ? 1 : 0] }
+      shared < LONG ? ids : ids[0, from] + tokens[date] + ids[to..]
+    end
+
     # What a saved session (Citri::PromptCache#save_session) depends on: the
     # model files, by name, size and a digest of their first 4 MiB (the
     # metadata and the tensor layout), the options and the layer groups, which

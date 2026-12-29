@@ -122,6 +122,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @seen = TextTokens.new
     @message_start, @message_body, @message_end, @turn_end = %w[<|start|> <|message|> <|eom|> <|eot|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
+    @date = date_range
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length'), device: vision_device) if mmproj
     build = plan_memory(draft, gpu_index, requested, explicit, share_drafter)
     @context_size = build.capacity
@@ -227,6 +228,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # completions stream every token.
   def complete(prepared, request, limit, timings)
     ids, conversation, stops = prepared.ids, prepared.conversation, request.stops
+    ids = @cache.with_its_date(ids, @date) if request.reuse && conversation&.answered?
     output = nil
     header = conversation ? +''.b : nil
     call_bytes = nil
@@ -302,6 +304,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     value.is_a?(Integer) ? value : Integer(value, 10)
   rescue ArgumentError, TypeError
     raise ArgumentError, "#{name} must be an integer"
+  end
+
+  # Where the date's tokens are in a chat, which is the same in all.
+  def date_range
+    one, other = %w[2000-01-01 1999-12-31].map do |date|
+      Chat.tokens(@vocab, @specials, MuseChat.new([{'role' => 'user', 'content' => ''}], [], 'auto', reasoning: 'low', date: date).prompt)
+    end
+    Range.new(*one.each_index.select { |i| one[i] != other[i] }.minmax)
   end
 
   # Each <|patch|> of an image part becomes that image's tokens.

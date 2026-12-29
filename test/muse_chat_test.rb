@@ -143,6 +143,35 @@ class MuseChatTest < Minitest::Test
     end
   end
 
+  # A conversation that goes on asks for the date that it began with; a new one
+  # begins today.
+  def test_the_date_of_a_conversation
+    {'user' => [5, 6, 7], 'assistant' => [5, 60, 7]}.each do |role, expected|
+      server = Citri::Engine::MuseGlimmer15::RX7900XTX.allocate
+      given = nil
+      cache = Object.new
+      cache.define_singleton_method(:generate) { |ids, _limit, **| given = ids }
+      cache.define_singleton_method(:cached_tokens) { 0 }
+      cache.define_singleton_method(:with_its_date) { |ids, date| ids.dup.tap { |changed| changed[date] = 60 } }
+      {cache: cache, date: 1..1, turn_end: 903}.each { |k, v| server.instance_variable_set(:"@#{k}", v) }
+      conversation = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}, {'role'=>role, 'content'=>'Hm'}], [], 'auto', reasoning: 'low')
+      prepared = Citri::Engine::MuseGlimmer15::RX7900XTX::Prepared.new([5, 6, 7], nil, conversation, {})
+      server.complete(prepared, Citri::OpenAI::Request.new(stops: [], reuse: true), 0, Citri::OpenAI::Timings.new) {}
+      assert_equal expected, given
+    end
+  end
+
+  # Where the date is in every chat, for the cache: the tokens that change with it.
+  def test_where_the_date_is
+    server = Citri::Engine::MuseGlimmer15::RX7900XTX.allocate
+    prompts = []
+    tokens = ->(_, _, text, *) { prompts << unmarked(text); unmarked(text)[/\A.*?Current date: [0-9-]+/m].scan(/\d{1,3}|\D/) }
+    range = Citri::Engine::MuseGlimmer15::RX7900XTX::Chat.stub(:tokens, tokens) { server.send(:date_range) }
+    today = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [], 'auto', reasoning: 'low').prompt
+    assert_equal Time.now.strftime('%Y-%m-%d'), tokens.call(nil, nil, today)[range].join
+    assert_equal 2, prompts.first(2).uniq.size
+  end
+
   def test_tolerant_tool_calls_are_an_option
     body = "Two cities.\n#{block(invoke, invoke('get_weather', 'Rome'))}"
     pieces = ['assistant to=get_weather', body]

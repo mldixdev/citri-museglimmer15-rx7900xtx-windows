@@ -20,12 +20,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # undeclared: true takes calls of functions that are not among the tools
     # for calls, too.
-    def initialize(messages, tools, choice, reasoning:, undeclared: false)
+    def initialize(messages, tools, choice, reasoning:, undeclared: false, date: Time.now.strftime('%Y-%m-%d'))
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
       raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
       raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
       raise ArgumentError, "reasoning_effort must be one of #{MuseSampling::EFFORTS.join(', ')}" unless MuseSampling::EFFORTS.include?(reasoning)
-      @messages, @reasoning, @undeclared = messages, reasoning, undeclared
+      @messages, @reasoning, @undeclared, @date = messages, reasoning, undeclared, date
       @tools = choice == 'none' ? [] : tools
       @schemas = @tools.to_h do |tool|
         f = tool['function'] if tool.is_a?(Hash) && tool['type'] == 'function'
@@ -36,6 +36,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       @images = []
     end
+
+    # Whether it goes on, and does not begin with this request.
+    def answered? = @messages.any? { |message| message['role'] == 'assistant' }
 
     def prompt
       @images = []
@@ -49,7 +52,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         messages = messages.drop(1)
       end
       parts = [+'You are an open source large language model trained by Meta Superintelligence Labs',
-               "Knowledge cutoff: #{MuseSampling::CUTOFF_DATE}.", "Current date: #{Time.now.strftime('%Y-%m-%d')}."]
+               "Knowledge cutoff: #{MuseSampling::CUTOFF_DATE}.", "Current date: #{@date}."]
       parts << instructions if instructions && !instructions.empty?
       parts << tool_definitions unless @tools.empty?
       unless instructions && unmarked(instructions).downcase.include?('reasoning strength:')
