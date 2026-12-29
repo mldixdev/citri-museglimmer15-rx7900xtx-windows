@@ -47,7 +47,7 @@ From a console in the package's folder, `citri.cmd` takes the options:
 .\citri.cmd --help
 .\citri.cmd --listen 9000
 .\citri.cmd --listen --context-size 524288
-.\citri.cmd --listen --cache-sessions 8 --cache-size 12288 --enable-tolerant-tool-calls
+.\citri.cmd --listen --cache-sessions 32 --cache-size 12288 --enable-tolerant-tool-calls
 ```
 
 - The context is 262,144 tokens unless you say otherwise. 524,288 is the most that was tested; it takes 1.4 GB more of the card's memory.
