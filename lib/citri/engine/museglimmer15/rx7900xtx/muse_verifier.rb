@@ -312,28 +312,37 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # Prompt batches of the full width, the last one padded by repeating
     # its last position, which writes no K/V. With tails: true, a remainder
-    # shorter than TAIL_BATCH runs as verification-width rows (8 at a time,
-    # then the rest) instead of a padded batch. Yields each run's position
-    # and token count before the next run replaces its features.
-    TAIL_BATCH = 64
+    # of up to longest_tail tokens runs as verification-width rows (the widest
+    # at a time, then the rest, nine to fifteen as sixteen) instead of a padded
+    # batch. Yields each run's position and token count before the next run
+    # replaces its features.
     def prefill(ids, tails: false)
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       offset = 0
       while offset < ids.size
         rest = ids.size-offset
-        batched = !tails || rest >= TAIL_BATCH
-        n = [rest, batched ? @batch : 8].min
+        batched = !tails || rest > longest_tail
+        n = [rest, batched ? @batch : widest].min
         slice = ids.slice(offset, n)
         if batched
           forward(slice, 1, false, pad: @batch)
         else
-          forward(slice, n == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(n), false)
+          width = n > 8 ? 16 : n
+          forward(slice, width == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(width), false, pad: width)
         end
         @tokens&.concat(slice)
         @history = (@history + plain(slice)).last(Sampling::HISTORY) if @history
         yield @position-n, n if block_given?
         offset += n
       end
+    end
+
+    # The most tokens that rows read sooner than a batch, here on. On the RX
+    # 7900 XTX a batch takes 292 ms and 1.24 more for each 1,000 tokens that
+    # precede it, and sixteen rows 20.1 and 0.039.
+    def longest_tail
+      return 63 if widest < 16
+      16 * ((292+1.24e-3*@position) / (20.1+3.86e-5*@position)).floor
     end
 
     # Before prefilling after the drafter used the shared region: the

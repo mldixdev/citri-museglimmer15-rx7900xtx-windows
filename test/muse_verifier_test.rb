@@ -1,8 +1,9 @@
 require 'minitest/autorun'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx'
 
-# The recent tokens that the output head's kernel gets for each row of a run,
-# from the verifier's own bookkeeping. The card is a pretence.
+# The verifier's own bookkeeping: the recent tokens that the output head's
+# kernel gets for each row of a run, and the runs that read a prompt. The card
+# is a pretence.
 class MuseVerifierTest < Minitest::Test
   M = Citri::Engine::MuseGlimmer15::RX7900XTX
 
@@ -60,5 +61,57 @@ class MuseVerifierTest < Minitest::Test
     target = verifier([5])
     rows = recent { target.verify((11..20).to_a) }
     assert_equal [16, [5, *11..20], [[]]*6], [rows.size, rows[9], rows.last(6)]
+  end
+
+  # Notes the runs: how many tokens, in which mode, as how many rows.
+  class Reader < M::MuseVerifier
+    attr_reader :runs, :position, :tokens
+    def initialize(position, wide: true) = (@position, @wide, @runs, @tokens, @batch, @capacity = position, wide, [], [], 512, 1 << 20)
+    def widest = @wide ? 16 : 8
+
+    private
+
+    def forward(ids, mode, head, pad: ids.size)
+      raise 'a prompt needs no output' if head
+      @runs << [ids.size, mode, pad]
+      @position += ids.size
+    end
+  end
+
+  # The runs that read this many tokens from a position on, each token once.
+  def read(count, position, tails: true, **options)
+    reader = Reader.new(position, **options)
+    seen = []
+    reader.prefill((1..count).to_a, tails: tails) { |first, n| seen.concat((first...first+n).to_a) }
+    assert_equal [(1..count).to_a, (position...position+count).to_a], [reader.tokens, seen]
+    reader.runs
+  end
+
+  def rows(count, at_a_time)
+    (1..count).each_slice(at_a_time).map do |ids|
+      width = ids.size > 8 ? 16 : ids.size
+      [ids.size, width == 1 ? 0 : M::MuseVerifierGraph::WIDTH_MODES.fetch(width), width]
+    end
+  end
+
+  # What is left of a prompt after its batches of 512 takes a whole batch, or
+  # sixteen rows at a time where that is sooner. Batches slow down more with
+  # what precedes them.
+  def test_a_short_rest_is_read_in_rows
+    {0 => 224, 2_000 => 224, 120_000 => 272, 300_000 => 320}.each do |position, longest|
+      (1..longest).each { |count| assert_equal rows(count, 16), read(count, position), "#{count} at #{position}" }
+      assert_equal [[longest+1, 1, 512]], read(longest+1, position)
+      assert_equal [[512, 1, 512], *rows(100, 16)], read(612, position)
+      assert_equal [[512, 1, 512], [500, 1, 512]], read(1012, position)
+      assert_equal [[12, 1, 512]], read(12, position, tails: false)
+    end
+  end
+
+  # Not where sixteen rows cost far more than eight.
+  def test_a_short_rest_with_eight_rows_at_most
+    [0, 300_000].each do |position|
+      (1..63).each { |count| assert_equal rows(count, 8), read(count, position, wide: false) }
+      assert_equal [[64, 1, 512]], read(64, position, wide: false)
+    end
   end
 end

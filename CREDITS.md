@@ -18,6 +18,7 @@ These people have code in that history:
 And these have some in what this port took from later versions of the original:
 
 - **[unimo-chan](https://github.com/unimo-chan)** and **[Matthew Lenz](https://github.com/matthewlenz)**: more ways to understand a call that the model wrote a little wrong.
+- **[qkkk8402](https://github.com/qkkk8402)**: reading the last tokens of a prompt sixteen at a time ([#23](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/pull/23)).
 
 ## Code and ideas in the Windows port
 
