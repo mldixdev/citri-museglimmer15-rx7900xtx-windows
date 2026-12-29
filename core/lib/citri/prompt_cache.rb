@@ -99,9 +99,25 @@ module Citri
     # requests have such ones, and each would take the budget of the long
     # conversations to save a fraction of a second.
     SHORTEST_SYSTEM = 2048
-    # used: when it was live for the last time, by a clock that ticks as one is
-    # parked. The list is in that order.
-    Parked = Struct.new(:key, :tokens, :kv, :state, :checkpoints, :bytes, :used)
+    # The checkpoints that a conversation keeps, beside those of its end and of
+    # its system message, while there is anything else that can go.
+    LEAST = 4
+    # bytes: without its state and its checkpoints. used: when it was live for
+    # the last time, by a clock that ticks as one is parked. The list is in that
+    # order.
+    Parked = Struct.new(:key, :tokens, :kv, :state, :checkpoints, :bytes, :used, :system_end) do
+      # How many checkpoints it can do without.
+      def spare = (checkpoints.keys - [system_end, tokens.size]).size - LEAST
+
+      # The one that it misses the least: without it, going back costs the least
+      # more for its distance. The last one stays.
+      def dispensable
+        points = [0, *checkpoints.keys, tokens.size].uniq.sort
+        points.each_cons(3).reject { |_, position, _| position == system_end }.min_by do |older, _, newer|
+          newer == points.last ? Float::INFINITY : (newer-older).fdiv(points.last-newer)
+        end[1]
+      end
+    end
     attr_reader :cached_tokens
 
     def initialize(capacity, sessions: 4, ram_mib: 1024, storage: :ram)
@@ -161,7 +177,7 @@ module Citri
     end
 
     def close
-      trim_parked(0,0)
+      discard(@parked.shift) until @parked.empty?
       release_graph
       @spill&.close
     end
@@ -181,7 +197,9 @@ module Citri
         restore(position, @checkpoints[position])
         self.checkpoints = @checkpoints.reject { |n,_| n > position }
       end
-      trim_parked(@session_limit-1, @checkpoints.size*state_bytes)
+      # Not before now: the conversation that was live is parked with its own.
+      @system_end = system_end
+      self.checkpoints = fitting(@checkpoints)
       @key = key
       @cached_tokens = @target.position
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
@@ -193,8 +211,6 @@ module Citri
       # request cancelled mid-prefill sees a sparser table than before.
       @checkpoint_boundary = boundary
       @checkpoint_start = @target.position
-      # Not before now: the conversation that was live is parked with its own.
-      @system_end = system_end
       # A changed final question can otherwise miss up to SPACING tokens.
       # Split only at an existing 512-token batch boundary, or
       # reuse a matching checkpoint left by an earlier suffix edit.
@@ -358,20 +374,26 @@ module Citri
       self.checkpoints = {}
       @checkpoints = entry.checkpoints.select { |n,_| n <= position }
       @checkpoints.each_value { |slot,_| @spill.retain(slot.first) } if @file_backed
+      # To lend its system message is no use of it.
+      entry.used = tick if fork && position != system_end
+    ensure
       if fork
-        # To lend its system message is no use of it.
-        entry.used = tick unless position == system_end
         @parked << entry
         @parked.sort_by!(&:used)
+      else
+        discard(entry)
       end
-      fork_kept = fork
-    ensure
-      discard(entry) unless fork_kept
     end
 
     def tick = @clock += 1
     def state_bytes = states.sum(&:state_bytes)
-    def parked_bytes = @parked.sum(&:bytes)
+    # What the budget has to hold with coming. A checkpoint that conversations
+    # share, as that of their system message, is there only once.
+    def bytes_with(coming)
+      all = [*@parked, coming]
+      snapshots = all.flat_map { |entry| [entry.state, *entry.checkpoints.values] }.compact.uniq(&:object_id)
+      all.sum(&:bytes) + snapshots.size*state_bytes
+    end
 
     def discard(entry)
       return unless @file_backed
@@ -380,16 +402,43 @@ module Citri
       entry.checkpoints.each_value { |slot,_| @spill.release(slot.first) }
     end
 
-    def trim_parked(count, reserved_bytes)
-      discard(@parked.shift) while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
+    # Makes room in the budget for coming, a conversation that is live or about
+    # to be parked, and leaves at most count others. Whichever has the most
+    # checkpoints to spare loses one, until none has any. Only then does the
+    # conversation used longest ago go, since that is often a long one that
+    # waits for its subagents, and takes minutes to read again.
+    def trim_parked(count, coming)
+      discard(@parked.shift) while @parked.size > count
+      while bytes_with(coming) > @budget
+        entry = [*@parked, coming].max_by(&:spare)
+        if entry.spare.positive?
+          slot, = entry.checkpoints.delete(entry.dispensable)
+          # What is coming does not hold its slots yet.
+          @spill.release(slot.first) if slot && entry.kv
+        elsif @parked.any?
+          discard(@parked.shift)
+        elsif coming.checkpoints.empty?
+          break
+        else
+          drop_oldest(coming.checkpoints)
+        end
+      end
+    end
+
+    # What stays of the live conversation's checkpoints beside the parked ones,
+    # and room for more of them.
+    def fitting(checkpoints, more = 0)
+      live = Parked.new(nil, [], nil, nil, checkpoints.dup, more*state_bytes, nil, @system_end)
+      trim_parked(@session_limit-1, live)
+      live.checkpoints
     end
 
     def park(max_entries = @session_limit-1)
       join_pending_snapshot
       tokens = @target.tokens
       return if tokens.empty? || max_entries.zero?
-      bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
-      return if bytes > @budget
+      bytes = @target.kv_bytes(tokens.size) + tokens.size*8
+      return if bytes + state_bytes > @budget
       if @key && (old = @parked.find { |entry| entry.key == @key })
         # Replace the parked entry only when the live sequence extends it.
         # A shorter divergent branch keeps the longer parked fork alive.
@@ -401,9 +450,8 @@ module Citri
       points = @checkpoints.dup
       # A prefill-only request already saved the live end of the sequence.
       tip = points.delete(tokens.size)
-      drop_oldest(points) until points.empty? || bytes + points.size*state_bytes <= @budget
-      bytes += points.size*state_bytes
-      trim_parked(max_entries-1, bytes)
+      entry = Parked.new(@key,tokens.dup,nil,tip,points,bytes,tick,@system_end)
+      trim_parked(max_entries-1, entry)
       kv = @file_backed ? SpillFile.open : []
       begin
         @target.transfer_kv(tokens.size,kv)
@@ -419,7 +467,8 @@ module Citri
         kv.close if @file_backed
         raise
       end
-      @parked << Parked.new(@key,tokens.dup,kv,state,points,bytes,tick)
+      entry.kv, entry.state = kv, state
+      @parked << entry
     end
 
     # The checkpoint of the system message goes last: how far it is from this
@@ -482,9 +531,7 @@ module Citri
         self.checkpoints = kept
         return
       end
-      drop_oldest(kept) while !kept.empty? && (kept.size+1)*bytes + parked_bytes > @budget
-      self.checkpoints = kept
-      trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
+      self.checkpoints = fitting(kept, 1)
       @checkpoints[position] = snapshot(defer: true)
     end
   end

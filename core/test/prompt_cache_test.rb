@@ -415,15 +415,133 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  # A cache of so many bytes whose checkpoints take a million each.
+  def with_large_states(storage, budget, **options)
+    target = Target.new
+    def target.state_bytes = 1_000_000
+    def target.snapshot = [[[position,@tokens.sum].pack('Q2').ljust(1_000_000, '.')],@tokens.last]
+    cache(target, storage: storage, **options).tap { |c| c.instance_variable_set(:@budget, budget) }
+  end
+
+  # The bytes that the cache really holds, of the live conversation too. In a
+  # file, each slot in use has as many references as users.
+  def held(c)
+    entries = parked(c)
+    states = entries.flat_map { |entry| [entry.state, *entry.checkpoints.values] } + c.instance_variable_get(:@checkpoints).values
+    if (spill = c.instance_variable_get(:@spill))
+      references = spill.instance_variable_get(:@refs).each_with_index.reject { |count, _| count.zero? }.to_h(&:reverse)
+      assert_equal states.map { |slot, _| slot.first }.tally, references
+    end
+    states.uniq(&:object_id).size*1_000_000 + entries.sum { |entry| entry.tokens.size*16 }
+  end
+
+  # When the budget is short, all conversations lose the checkpoints that are
+  # farthest from their end, but for that of the system message, before one of
+  # them goes: to read a long one again takes minutes.
+  def test_conversations_thin_out_before_one_goes
+    least = Citri::PromptCache::LEAST
+    each_storage do |storage|
+      c = with_large_states(storage, 26_000_000, sessions: 8)
+      asked = (1..3).map { |i| [i]*3000 + [i+10]*197_000 }
+      asked.each do |ids|
+        assert_equal 0, chat(c, ids, 3000)
+        assert_operator held(c), :<=, 26_000_000
+      end
+      assert_equal [1, 2], parked(c).map { |entry| entry.tokens.first }
+      parked(c).each do |entry|
+        others = entry.checkpoints.keys - [3000, entry.tokens.size]
+        assert_includes entry.checkpoints, 3000
+        assert_operator others.size, :>=, least
+        # From near for a changed question, and in proportion from farther back.
+        assert_equal [188_416, 196_608, 199_680], others.last(3)
+        [10_000, 30_000, 90_000].each do |back|
+          from = entry.tokens.size-back
+          assert_operator from - entry.checkpoints.keys.select { |n| n <= from }.max, :<=, 2*back
+        end
+      end
+      asked.each { |ids| assert_equal ids.size-1, chat(c, ids, 3000) }
+      assert_equal 3000, chat(c, [1]*3000 + [7]*100, 3000)
+      c
+    end
+  end
+
+  # With no more to spare, the conversation used longest ago goes, and no other.
+  def test_one_goes_when_none_can_thin_out_further
+    each_storage do |storage|
+      c = with_large_states(storage, 20_000_000, sessions: 8)
+      asked = (1..3).map { |i| [i]*3000 + [i+10]*197_000 }
+      asked.each do |ids|
+        chat(c, ids, 3000)
+        assert_operator held(c), :<=, 20_000_000
+      end
+      assert_equal [2], parked(c).map { |entry| entry.tokens.first }
+      assert_equal [asked[1].size-1, asked[2].size-1, 0], asked.values_at(1, 2, 0).map { |ids| chat(c, ids, 3000) }
+      c
+    end
+  end
+
+  # Also one that comes back with more checkpoints than there is room for now.
+  def test_a_conversation_that_comes_back_thins_out_too
+    each_storage do |storage|
+      c = with_large_states(storage, 40_000_000)
+      long, short = [1]*3000 + [2]*197_000, [5]*5000
+      [long, short].each { |ids| chat(c, ids, 3000) }
+      assert_operator parked(c).first.checkpoints.size, :>, 8
+      c.instance_variable_set(:@budget, 10_000_000)
+      assert_equal long.size-1, chat(c, long, 3000)
+      assert_operator held(c), :<=, 10_000_000
+      assert_includes positions(c), 3000
+      c
+    end
+  end
+
+  # Many short conversations with the same instructions share the checkpoint at
+  # the end of them, and take no more room for it than one.
+  def test_a_shared_checkpoint_counts_once
+    each_storage do |storage|
+      c = with_large_states(storage, 24_000_000, sessions: 32)
+      main = [1]*3000 + [2]*100_000
+      chat(c, main, 3000)
+      12.times { |i| assert_equal i.zero? ? 0 : 3000, chat(c, [5]*3000 + [i+10]*2000, 3000) }
+      assert_operator held(c), :<=, 24_000_000
+      assert_equal main.size-1, chat(c, main, 3000)
+      c
+    end
+  end
+
+  # What fails while a conversation lends its beginning does not cost that one.
+  def test_a_failed_loan_keeps_the_lender
+    each_storage do |storage|
+      target = Target.new
+      c = cache(target, storage: storage)
+      long = [1]*3000 + [2]*60_000
+      chat(c, long, 3000)
+      chat(c, [5]*4000, 3000)
+      target.define_singleton_method(:transfer_kv) { |n, kv, stored = nil| stored ? raise(IOError, 'lost') : super(n, kv, stored) }
+      assert_raises(IOError) { chat(c, [1]*3000 + [3]*500, 3000) }
+      target.singleton_class.remove_method(:transfer_kv)
+      target.rewind(0, nil)
+      assert_equal long.size-1, chat(c, long, 3000)
+      c
+    end
+  end
+
+  # A conversation of which all is reused goes on in place.
+  def test_no_copy_of_a_conversation_that_ends_with_the_system_message
+    c = cache
+    chat(c, [1]*3001, 3000)
+    assert_equal 3000, c.instance_variable_get(:@target).position
+    chat(c, [1]*3000 + [2]*100, 3000)
+    assert_empty parked(c)
+  ensure
+    c&.close
+  end
+
   # When the budget is short, the other checkpoints of a conversation go before
   # that of its system message, in the card and out of it.
   def test_the_system_message_outlasts_the_other_checkpoints
     each_storage do |storage|
-      target = Target.new
-      def target.state_bytes = 1_000_000
-      def target.snapshot = [[[position,@tokens.sum].pack('Q2').ljust(1_000_000, '.')],@tokens.last]
-      c = cache(target, storage: storage)
-      c.instance_variable_set(:@budget, 3_500_000)
+      c = with_large_states(storage, 3_500_000)
       long = [1]*3000 + [2]*57_000
       chat(c, long, 3000)
       assert_equal 3, positions(c).size
