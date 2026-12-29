@@ -253,7 +253,7 @@ module Citri
       if data['continue_final_message'] || data['add_generation_prompt'] == false
         raise ArgumentError, 'continuing a partial assistant message is unsupported'
       end
-      raise ArgumentError, 'only text output is supported' if data['response_format'] && data['response_format'] != {'type'=>'text'}
+      raise ArgumentError, 'response_format is not supported: only text output is' if data['response_format'] && data['response_format'] != {'type'=>'text'}
       raise ArgumentError, 'frequency_penalty is unsupported' unless data.fetch('frequency_penalty',0) == 0
       stream = data.fetch('stream',false)
       raise ArgumentError, 'stream must be boolean' unless [true,false].include?(stream)

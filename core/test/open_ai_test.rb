@@ -167,6 +167,14 @@ class OpenAITest < Minitest::Test
     end
   end
 
+  # Clients ask again without the format when the error names it: Hermes does so
+  # for the titles of its conversations.
+  def test_names_the_format_that_it_cannot_give
+    format = {type: 'json_schema', json_schema: {name: 'title', schema: {type: 'object'}}}
+    status, _, body = post(Engine.new, '/v1/chat/completions', messages: [{role: 'user', content: 'x'}], response_format: format)
+    assert_equal [400, 'response_format is not supported: only text output is'], [status, JSON.parse(body).dig('error', 'message')]
+  end
+
   def test_stream_reports_inference_errors_and_closes
     engine = Engine.new
     engine.failure = IOError.new('spill failed')
