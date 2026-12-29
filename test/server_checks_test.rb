@@ -61,7 +61,7 @@ class ServerChecksTest < Minitest::Test
   def test_a_wrong_word_in_every_try
     {/current time/ => [:agent, "it uses the tool's result"], /my dog called/ => [:conversation, 'it remembers a name'],
      /number plus one/ => [:cancelled, 'cancelling a new message keeps the conversation'], /First image/ => [:images, 'two images in one message'],
-     /from 1 to 40/ => [:temperature_zero, 'temperature 0'], /Copy this file/ => [:copy, 'it copies a file exactly']}.each do |question, (part, name)|
+     /from 1 to 40/ => [:settings, 'temperature 0'], /Copy this file/ => [:copy, 'it copies a file exactly']}.each do |question, (part, name)|
       good, output = checks(part) { |server| server.change(question) { |reply, _| reply[:text] = +'Hm.' } }
       refute good, output
       assert_equal [name], failed(output), output
@@ -104,6 +104,13 @@ class ServerChecksTest < Minitest::Test
     assert_match(/^FAIL .*--cache-sessions/, output)
   end
 
+  # As one that loads the model again for each change.
+  def test_a_server_that_waits_for_other_settings
+    good, output = checks(:settings) { |server| server.change(/from 1 to 40/) { |reply, times| reply[:before] = 3.1 if times == 2 } }
+    refute good
+    assert_equal ['other settings do not make it wait'], failed(output), output
+  end
+
   def test_an_answer_that_ends_before_the_context
     good, output = checks(:context_end, context: 4096) do |server|
       server.change(/one, two, three|Copy this file/) { |reply, _| reply.update(finish: 'stop') if reply[:text].size > 4000 }
@@ -129,7 +136,7 @@ class ServerChecksTest < Minitest::Test
   # Not every server says what it has.
   def test_a_server_that_says_nothing_of_itself
     [[], {}, {default_generation_settings: 3}, {default_generation_settings: {n_ctx: 'many'}, modalities: nil}].each do |props|
-      good, output = checks(:temperature_zero, :images, props: props)
+      good, output = checks(:settings, :images, props: props)
       assert good, output
       refute_match(/^skip/, output)
     end

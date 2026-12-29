@@ -28,11 +28,10 @@ class Checks
     cancelled: ['a long prompt that is cancelled', 65_536],
     copy: ['an exact copy', 16_384],
     images: ['images', 16_384],
-    temperature_zero: ['temperature 0', 2_048],
+    settings: ['requests with other settings', 2_048],
     context_end: ["the context's end", 4_096]
   }.freeze
-  # Only the likeliest token, without the time that another temperature costs.
-  LIKELIEST = {min_p: 1.0}.freeze
+  LIKELIEST = {temperature: 0}.freeze
   TRIES = 3..5 # their seeds
 
   USAGE = <<~TEXT
@@ -224,10 +223,15 @@ class Checks
     check('it copies a file exactly', good, reply.speed)
   end
 
-  # The last part: for it, the engine builds its graphs anew.
-  def temperature_zero
-    count = @server.chat([user('Count from 1 to 40, with commas in between and nothing else.')], temperature: 0)
+  # Agents ask at temperature 0 between two turns of a conversation. Nobody may
+  # wait for that, as when the model is loaded into the card again.
+  def settings
+    _, count, *others = [{}, LIKELIEST, {presence_penalty: 0.5}, {}].map do |options|
+      @server.chat([user('Count from 1 to 40, with commas in between and nothing else.')], **options)
+    end
     check('temperature 0', count.text.gsub(/\s/, '').include?((1..40).to_a.join(',')), count.text)
+    waits = [count, *others].map { |reply| reply.first || Float::INFINITY }
+    check('other settings do not make it wait', waits.max < 3, "first text after #{waits.map { |s| s.round(1) }.join(', ')} s")
   end
 
   def copy_request(text) = [user("Copy this file exactly as it is, without a word of yours, in a block of code:\n```ruby\n#{text}\n```")]
