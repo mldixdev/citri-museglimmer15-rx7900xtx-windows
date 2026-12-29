@@ -465,14 +465,62 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  # A long conversation that waits for short ones stays as it is, and those keep
+  # little more than their end, since they take seconds to read again.
+  def test_short_conversations_give_up_more_for_a_long_one
+    each_storage do |storage|
+      c = with_large_states(storage, 16_000_000, sessions: 4)
+      long = [1]*3000 + [2]*97_000
+      chat(c, long, 3000)
+      # Three that take turns.
+      [15_000, 22_000, 30_000].each do |size|
+        3.times do |i|
+          chat(c, [5]*3000 + [i+10]*size, 3000)
+          assert_operator held(c), :<=, 16_000_000
+          assert_operator (parked(c).first.checkpoints.keys - [3000]).size, :>=, Citri::PromptCache::LEAST
+        end
+      end
+      assert_equal long.size-1, chat(c, long, 3000)
+      c
+    end
+  end
+
+  # But a long one that is live gives up no more for short ones that are done.
+  def test_a_long_conversation_gives_up_no_more_for_short_ones
+    each_storage do |storage|
+      c = with_large_states(storage, 14_000_000, sessions: 8)
+      long = [1]*3000 + [2]*197_000
+      3.times { |i| chat(c, [5]*3000 + [i+10]*30_000, 3000) }
+      chat(c, long, 3000)
+      assert_operator held(c), :<=, 14_000_000
+      assert_operator (positions(c) - [3000]).size, :>=, Citri::PromptCache::LEAST
+      assert_operator parked(c).size, :<, 3
+      c
+    end
+  end
+
+  # And the one that would go stays, if it fits with only its last.
+  def test_the_one_that_would_go_gives_up_more_before
+    each_storage do |storage|
+      c = with_large_states(storage, 11_000_000, sessions: 8)
+      asked = [100_000, 200_000].map { |size| [1]*3000 + [size]*(size-3000) }
+      asked.each do |ids|
+        chat(c, ids, 3000)
+        assert_operator held(c), :<=, 11_000_000
+      end
+      assert_equal asked[0].size-1, chat(c, asked[0], 3000)
+      c
+    end
+  end
+
   # With no more to spare, the conversation used longest ago goes, and no other.
   def test_one_goes_when_none_can_thin_out_further
     each_storage do |storage|
-      c = with_large_states(storage, 20_000_000, sessions: 8)
+      c = with_large_states(storage, 14_000_000, sessions: 8)
       asked = (1..3).map { |i| [i]*3000 + [i+10]*197_000 }
       asked.each do |ids|
         chat(c, ids, 3000)
-        assert_operator held(c), :<=, 20_000_000
+        assert_operator held(c), :<=, 14_000_000
       end
       assert_equal [2], parked(c).map { |entry| entry.tokens.first }
       assert_equal [asked[1].size-1, asked[2].size-1, 0], asked.values_at(1, 2, 0).map { |ids| chat(c, ids, 3000) }
@@ -519,6 +567,23 @@ class PromptCacheTest < Minitest::Test
       chat(c, [5]*4000, 3000)
       target.define_singleton_method(:transfer_kv) { |n, kv, stored = nil| stored ? raise(IOError, 'lost') : super(n, kv, stored) }
       assert_raises(IOError) { chat(c, [1]*3000 + [3]*500, 3000) }
+      target.singleton_class.remove_method(:transfer_kv)
+      target.rewind(0, nil)
+      assert_equal long.size-1, chat(c, long, 3000)
+      c
+    end
+  end
+
+  # Nor does what fails while a conversation comes back.
+  def test_a_failed_return_keeps_the_conversation
+    each_storage do |storage|
+      target = Target.new
+      c = cache(target, storage: storage)
+      long = [1]*3000 + [2]*60_000
+      chat(c, long, 3000)
+      chat(c, [5]*4000, 3000)
+      target.define_singleton_method(:transfer_kv) { |n, kv, stored = nil| stored ? raise(IOError, 'lost') : super(n, kv, stored) }
+      assert_raises(IOError) { chat(c, long, 3000) }
       target.singleton_class.remove_method(:transfer_kv)
       target.rewind(0, nil)
       assert_equal long.size-1, chat(c, long, 3000)

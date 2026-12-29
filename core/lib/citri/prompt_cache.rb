@@ -106,8 +106,11 @@ module Citri
     # the last time, by a clock that ticks as one is parked. The list is in that
     # order.
     Parked = Struct.new(:key, :tokens, :kv, :state, :checkpoints, :bytes, :used, :system_end) do
-      # How many checkpoints it can do without.
-      def spare = (checkpoints.keys - [system_end, tokens.size]).size - LEAST
+      # How many checkpoints it can do without, if it keeps so many.
+      def spare(least = LEAST) = (checkpoints.keys - [system_end, tokens.size]).size - least
+
+      # How long it is. The live one has no tokens here, but its checkpoints.
+      def reach = [tokens.size, *checkpoints.keys].max
 
       # The one that it misses the least: without it, going back costs the least
       # more for its distance. The last one stays.
@@ -376,12 +379,14 @@ module Citri
       @checkpoints.each_value { |slot,_| @spill.retain(slot.first) } if @file_backed
       # To lend its system message is no use of it.
       entry.used = tick if fork && position != system_end
+      moved = !fork
     ensure
-      if fork
+      # It stays if it only lent its beginning, or if this failed.
+      if moved
+        discard(entry)
+      else
         @parked << entry
         @parked.sort_by!(&:used)
-      else
-        discard(entry)
       end
     end
 
@@ -403,15 +408,13 @@ module Citri
     end
 
     # Makes room in the budget for coming, a conversation that is live or about
-    # to be parked, and leaves at most count others. Whichever has the most
-    # checkpoints to spare loses one, until none has any. Only then does the
-    # conversation used longest ago go, since that is often a long one that
+    # to be parked, and leaves at most count others. Checkpoints go first, and
+    # then the conversation used longest ago, since that is often a long one that
     # waits for its subagents, and takes minutes to read again.
     def trim_parked(count, coming)
       discard(@parked.shift) while @parked.size > count
       while bytes_with(coming) > @budget
-        entry = [*@parked, coming].max_by(&:spare)
-        if entry.spare.positive?
+        if (entry = next_to_thin(coming))
           slot, = entry.checkpoints.delete(entry.dispensable)
           # What is coming does not hold its slots yet.
           @spill.release(slot.first) if slot && entry.kv
@@ -423,6 +426,19 @@ module Citri
           drop_oldest(coming.checkpoints)
         end
       end
+    end
+
+    # The conversation that loses a checkpoint next: the one with the most to
+    # spare. Once none has any, those that are shorter than the one that would go
+    # keep only their last, since they take less time to read again than it, and
+    # then that one too.
+    def next_to_thin(coming)
+      all = [*@parked, coming]
+      entry = all.max_by(&:spare)
+      return entry if entry.spare.positive?
+      return unless (first = @parked.first)
+      shorter = all.select { |other| other.reach < first.reach }.max_by { |other| other.spare(1) }
+      [shorter, first].compact.find { |other| other.spare(1).positive? }
     end
 
     # What stays of the live conversation's checkpoints beside the parked ones,
