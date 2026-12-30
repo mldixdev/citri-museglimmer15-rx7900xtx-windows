@@ -4,7 +4,7 @@ Who made what is in this repository and in the package, code and ideas alike. If
 
 ## Citri
 
-**[Kazuho Oku](https://github.com/kazuho)** wrote [Citri](https://github.com/kazuho/citri) and its [engine for Muse Glimmer 1.5 on the RX 7900 XTX](https://github.com/kazuho/citri-museglimmer15-rx7900xtx): the server, the prompt cache, the graphs, the shaders and the DFlash2 decoding for Linux (MIT). This port starts from version 0.3.6 of the engine and 0.1.5 of the core, and keeps their history. It also has, from 0.4.0, the output head that serves every sampling setting, and from 0.4.1 the checkpoint at the end of the system message.
+**[Kazuho Oku](https://github.com/kazuho)** wrote [Citri](https://github.com/kazuho/citri) and its [engine for Muse Glimmer 1.5 on the RX 7900 XTX](https://github.com/kazuho/citri-museglimmer15-rx7900xtx): the server, the prompt cache, the graphs, the shaders and the DFlash2 decoding for Linux (MIT). This port starts from version 0.3.6 of the engine and 0.1.5 of the core, and keeps their history. It also has, from 0.4.0, the output head that serves every sampling setting, from 0.4.1 the checkpoint at the end of the system message, and from 0.2.0 of the core the way to choose which checkpoint goes first when memory is short.
 
 These people have code in that history:
 
@@ -19,6 +19,7 @@ And these have some in what this port took from later versions of the original:
 
 - **[unimo-chan](https://github.com/unimo-chan)** and **[Matthew Lenz](https://github.com/matthewlenz)**: more ways to understand a call that the model wrote a little wrong.
 - **[qkkk8402](https://github.com/qkkk8402)**: reading the last tokens of a prompt sixteen at a time ([#23](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/pull/23)).
+- **[brocasm](https://github.com/brocasm)**: the idea that the server says in its log why it refused a request ([#16](https://github.com/kazuho/citri/pull/16)).
 
 ## Code and ideas in the Windows port
 
