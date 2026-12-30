@@ -31,6 +31,6 @@ class LayoutTest < Minitest::Test
 
   def test_the_version_names_the_port
     require_relative '../lib/citri/engine/museglimmer15/rx7900xtx'
-    assert_equal '0.3.6-windows.1', Citri::Engine::MuseGlimmer15::RX7900XTX::VERSION
+    assert_equal '0.3.6-windows.2', Citri::Engine::MuseGlimmer15::RX7900XTX::VERSION
   end
 end
