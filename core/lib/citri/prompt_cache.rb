@@ -104,13 +104,15 @@ module Citri
     LEAST = 4
     # bytes: without its state and its checkpoints. used: when it was live for
     # the last time, by a clock that ticks as one is parked. The list is in that
-    # order.
-    Parked = Struct.new(:key, :tokens, :kv, :state, :checkpoints, :bytes, :used, :system_end) do
+    # order. common: how many of its first tokens a later conversation has too.
+    # failed: its last copy to the card did.
+    Parked = Struct.new(:key, :tokens, :kv, :state, :checkpoints, :bytes, :used, :system_end, :common, :failed) do
       # How many checkpoints it can do without, if it keeps so many.
       def spare(least = LEAST) = (checkpoints.keys - [system_end, tokens.size]).size - least
 
-      # How long it is. The live one has no tokens here, but its checkpoints.
-      def reach = [tokens.size, *checkpoints.keys].max
+      # How much would have to be read again if it went. The live one has no
+      # tokens here, but its checkpoints.
+      def loss = [tokens.size, *checkpoints.keys].max - common
 
       # The one that it misses the least: without it, going back costs the least
       # more for its distance. The last one stays.
@@ -341,10 +343,12 @@ module Citri
       active = reuse && key == @key ? reusable(live,@checkpoints,ids,boundary) : 0
       best = nil
       position = active
+      found = []
       if reuse
         @parked.each do |entry|
           next unless entry.key == key
           n = reusable(entry.tokens,entry.checkpoints,ids,boundary)
+          found << [entry, n]
           next if key.nil? && n*4 < entry.tokens.size && !(system_end && n >= system_end)
           best, position = entry, n if n > position
         end
@@ -361,6 +365,8 @@ module Citri
         # Different explicit identities have independent rollback histories.
         self.checkpoints = {}
       end
+      # From now on, the live conversation has that part of them.
+      found.each { |entry, n| entry.common = [entry.common, n].max }
       position
     end
 
@@ -370,6 +376,7 @@ module Citri
       # returning to the full history still hits the cache instead of
       # re-prefilling tens of thousands of tokens.
       fork = position < entry.tokens.size
+      again, entry.failed = entry.failed, true
       park unless entry.key && entry.key == @key
       @target.transfer_kv(position,entry.kv,entry.tokens.size)
       @target.tokens.replace(entry.tokens.first(position))
@@ -379,10 +386,11 @@ module Citri
       @checkpoints.each_value { |slot,_| @spill.retain(slot.first) } if @file_backed
       # To lend its system message is no use of it.
       entry.used = tick if fork && position != system_end
-      moved = !fork
+      entry.failed = false
     ensure
-      # It stays if it only lent its beginning, or if this failed.
-      if moved
+      # It stays if it only lent its beginning, or if this failed for the first
+      # time. What fails again may be what is stored.
+      if entry.failed ? again : !fork
         discard(entry)
       else
         @parked << entry
@@ -429,22 +437,21 @@ module Citri
     end
 
     # The conversation that loses a checkpoint next: the one with the most to
-    # spare. Once none has any, those that are shorter than the one that would go
-    # keep only their last, since they take less time to read again than it, and
-    # then that one too.
+    # spare. Once none has any, those that take less time to read again than the
+    # one that would go keep only their last, and then that one too.
     def next_to_thin(coming)
       all = [*@parked, coming]
       entry = all.max_by(&:spare)
       return entry if entry.spare.positive?
       return unless (first = @parked.first)
-      shorter = all.select { |other| other.reach < first.reach }.max_by { |other| other.spare(1) }
-      [shorter, first].compact.find { |other| other.spare(1).positive? }
+      lesser = all.select { |other| other.loss < first.loss }.max_by { |other| other.spare(1) }
+      [lesser, first].compact.find { |other| other.spare(1).positive? }
     end
 
     # What stays of the live conversation's checkpoints beside the parked ones,
     # and room for more of them.
     def fitting(checkpoints, more = 0)
-      live = Parked.new(nil, [], nil, nil, checkpoints.dup, more*state_bytes, nil, @system_end)
+      live = Parked.new(nil, [], nil, nil, checkpoints.dup, more*state_bytes, nil, @system_end, 0)
       trim_parked(@session_limit-1, live)
       live.checkpoints
     end
@@ -466,7 +473,7 @@ module Citri
       points = @checkpoints.dup
       # A prefill-only request already saved the live end of the sequence.
       tip = points.delete(tokens.size)
-      entry = Parked.new(@key,tokens.dup,nil,tip,points,bytes,tick,@system_end)
+      entry = Parked.new(@key,tokens.dup,nil,tip,points,bytes,tick,@system_end,0)
       trim_parked(max_entries-1, entry)
       kv = @file_backed ? SpillFile.open : []
       begin

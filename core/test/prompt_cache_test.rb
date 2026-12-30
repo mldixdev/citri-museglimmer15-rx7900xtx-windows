@@ -513,6 +513,52 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  # That counts an answer, which has no checkpoints, and not what another has too.
+  def test_what_would_have_to_be_read_again
+    parked = Citri::PromptCache::Parked.new(nil, [1]*9000, nil, nil, {3000=>nil, 4096=>nil}, 0, 1, 3000, 0)
+    assert_equal 9000, parked.loss
+    parked.common = 4096
+    assert_equal 4904, parked.loss
+    # The live one, while its prompt is read.
+    assert_equal 4096, Citri::PromptCache::Parked.new(nil, [], nil, nil, {3000=>nil, 4096=>nil}, 0, nil, 3000, 0).loss
+  end
+
+  # A branch that was left is as long as the conversation that goes on, but only
+  # its end would have to be read again: that is not worth a checkpoint of it.
+  def test_a_branch_that_was_left_costs_the_conversation_no_checkpoints
+    each_storage do |storage|
+      c = with_large_states(storage, 19_000_000, sessions: 8)
+      long = [1]*3000 + [2]*197_000
+      chat(c, long, 3000)
+      chat(c, [5]*3000 + [6]*9000, 3000)
+      chat(c, long.first(195_000) + [7]*2000, 3000)
+      chat(c, [5]*3000 + [6]*30_000, 3000)
+      assert_operator held(c), :<=, 19_000_000
+      assert_equal 7, parked(c).last.tokens.last
+      assert_operator (parked(c).last.checkpoints.keys - [3000]).size, :>=, Citri::PromptCache::LEAST
+      c
+    end
+  end
+
+  # The same if the first one goes on, and the other was left.
+  def test_nor_does_a_branch_from_which_it_came_back
+    each_storage do |storage|
+      c = with_large_states(storage, 60_000_000, sessions: 8)
+      long = [1]*3000 + [2]*197_000
+      chat(c, long, 3000)
+      chat(c, [5]*3000 + [6]*9000, 3000)
+      chat(c, long.first(195_000) + [7]*10_000, 3000)
+      chat(c, [5]*3000 + [6]*10_000, 3000)
+      assert_equal long.size-1, chat(c, long + [8]*100, 3000)
+      c.instance_variable_set(:@budget, 19_000_000)
+      chat(c, [5]*3000 + [6]*30_000, 3000)
+      assert_operator held(c), :<=, 19_000_000
+      assert_equal 8, parked(c).last.tokens.last
+      assert_operator (parked(c).last.checkpoints.keys - [3000]).size, :>=, Citri::PromptCache::LEAST
+      c
+    end
+  end
+
   # With no more to spare, the conversation used longest ago goes, and no other.
   def test_one_goes_when_none_can_thin_out_further
     each_storage do |storage|
@@ -565,10 +611,7 @@ class PromptCacheTest < Minitest::Test
       long = [1]*3000 + [2]*60_000
       chat(c, long, 3000)
       chat(c, [5]*4000, 3000)
-      target.define_singleton_method(:transfer_kv) { |n, kv, stored = nil| stored ? raise(IOError, 'lost') : super(n, kv, stored) }
-      assert_raises(IOError) { chat(c, [1]*3000 + [3]*500, 3000) }
-      target.singleton_class.remove_method(:transfer_kv)
-      target.rewind(0, nil)
+      failing(target) { assert_raises(IOError) { chat(c, [1]*3000 + [3]*500, 3000) } }
       assert_equal long.size-1, chat(c, long, 3000)
       c
     end
@@ -582,13 +625,49 @@ class PromptCacheTest < Minitest::Test
       long = [1]*3000 + [2]*60_000
       chat(c, long, 3000)
       chat(c, [5]*4000, 3000)
-      target.define_singleton_method(:transfer_kv) { |n, kv, stored = nil| stored ? raise(IOError, 'lost') : super(n, kv, stored) }
-      assert_raises(IOError) { chat(c, long, 3000) }
-      target.singleton_class.remove_method(:transfer_kv)
-      target.rewind(0, nil)
+      failing(target) { assert_raises(IOError) { chat(c, long, 3000) } }
+      # No other has any of it.
+      assert_equal [long.size-1, 3999], parked(c).map(&:loss)
       assert_equal long.size-1, chat(c, long, 3000)
       c
     end
+  end
+
+  # But not for ever: what fails again may be what is stored, and it would keep
+  # the conversation from being read again.
+  def test_a_return_that_fails_again_gives_up_the_conversation
+    each_storage do |storage|
+      target = Target.new
+      c = cache(target, storage: storage)
+      long = [1]*3000 + [2]*60_000
+      chat(c, long, 3000)
+      chat(c, [5]*4000, 3000)
+      # In between it lends its beginning, so that the next failure is a first one.
+      failing(target) { assert_raises(IOError) { chat(c, long, 3000) } }
+      assert_equal 3000, chat(c, [1]*3000 + [3]*500, 3000)
+      chat(c, [5]*4000, 3000)
+      failing(target) do
+        assert_raises(IOError) { chat(c, long, 3000) }
+        assert_includes parked(c).map { |entry| entry.tokens.last }, 2
+        assert_raises(IOError) { chat(c, long, 3000) }
+        refute_includes parked(c).map { |entry| entry.tokens.last }, 2
+      end
+      assert_operator chat(c, long, 3000), :<=, 3000
+      c
+    end
+  end
+
+  # Nothing can be copied to the card while the block runs. The card is empty
+  # after an error.
+  def failing(target)
+    target.define_singleton_method(:transfer_kv) do |n, kv, stored = nil|
+      next super(n, kv, stored) unless stored
+      rewind(0, nil)
+      raise IOError, 'lost'
+    end
+    yield
+  ensure
+    target.singleton_class.remove_method(:transfer_kv)
   end
 
   # A conversation of which all is reused goes on in place.
